@@ -148,6 +148,38 @@ const speaking = {
   },
 };
 
+// ---------------------------------------------------------------- notification sounds
+// Short chimes synthesized with Web Audio, so no sound files are needed.
+const sounds = {
+  ctx: null,
+  // Create/resume the context from a click (join / leave) so browsers allow playback.
+  unlock() {
+    this.ctx ??= new AudioContext();
+    if (this.ctx.state === "suspended") this.ctx.resume();
+  },
+  /** Play notes in sequence: [frequencyHz, durationSec][] */
+  play(notes, { type = "sine", volume = 0.18 } = {}) {
+    if (!this.ctx) return;
+    let t = this.ctx.currentTime + 0.01;
+    for (const [freq, dur] of notes) {
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0, t);
+      gain.gain.linearRampToValueAtTime(volume, t + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(gain).connect(this.ctx.destination);
+      osc.start(t);
+      osc.stop(t + dur + 0.02);
+      t += dur * 0.75;
+    }
+  },
+  join() { this.play([[660, 0.14], [880, 0.22]]); },          // rising: someone (or you) joined
+  leave() { this.play([[880, 0.14], [587, 0.24]]); },         // falling: someone (or you) left
+  disconnect() { this.play([[392, 0.18], [330, 0.18], [262, 0.35]], { type: "triangle", volume: 0.22 }); },
+};
+
 // ---------------------------------------------------------------- tiles & layout
 function createTile(name, { self = false, screen = false } = {}) {
   const el = document.createElement("div");
@@ -226,6 +258,8 @@ async function joinCall(username, room) {
   ws.onerror = null;
   ws.onclose = () => {
     if (leaving) return;
+    leaving = true;
+    sounds.disconnect();
     toast("Disconnected from the server", true);
     setTimeout(() => location.assign(`/room/${encodeURIComponent(roomName)}`), 1500);
   };
@@ -237,6 +271,7 @@ async function joinCall(username, room) {
   $("call").classList.remove("hidden");
   $("room-name").textContent = room;
   speaking.start();
+  sounds.join();
   selfTile = createTile(username, { self: true });
   renderMediaButtons();
   if (local.audio) speaking.watch("self", local.audio, selfTile.el);
@@ -280,6 +315,7 @@ function handleServerMsg(msg, cfg) {
       break;
     case "peer-joined":
       addPeer(msg.peer);
+      sounds.join();
       toast(`${msg.peer.username} joined`);
       break;
     case "peer-updated": {
@@ -334,6 +370,7 @@ function removePeer(id) {
   peer.audioEl.srcObject = null;
   peer.tile.remove();
   updateLayout();
+  sounds.leave();
   toast(`${peer.info.username} left`);
 }
 
@@ -519,13 +556,17 @@ function toggleChat(show = $("chat").classList.contains("hidden")) {
 
 // ---------------------------------------------------------------- leave
 function leave() {
+  if (leaving) return;
   leaving = true;
+  sounds.unlock();
+  sounds.leave();
   ws?.close();
   sfu?.close();
   screenShare?.stream.getTracks().forEach((t) => t.stop());
   local.audio?.stop();
   local.video?.stop();
-  location.assign("/");
+  // Give the leave chime time to play before the page navigates away.
+  setTimeout(() => location.assign("/"), 450);
 }
 
 // ---------------------------------------------------------------- wiring
@@ -568,6 +609,8 @@ function initLobby() {
     if (!username || !room) return;
     $("join-btn").disabled = true;
     $("lobby-error").textContent = "";
+    sounds.unlock(); // inside the click, so the browser allows audio
+
     try {
       await joinCall(username, room);
     } catch (err) {
