@@ -1,6 +1,6 @@
 mod api;
-mod cloudflare;
 mod config;
+mod sfu;
 mod state;
 mod ws;
 
@@ -25,7 +25,14 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = config::Config::from_env()?;
-    let state = state::AppState::new(cloudflare::CloudflareClient::new(&cfg));
+    match (&cfg.own_sfu, &cfg.cf_sfu) {
+        (Some(own), Some(_)) => {
+            tracing::info!("SFU: own SFU at {}, Cloudflare as fallback", own.base_url)
+        }
+        (Some(own), None) => tracing::info!("SFU: own SFU at {} (no fallback)", own.base_url),
+        (None, _) => tracing::info!("SFU: Cloudflare only"),
+    }
+    let state = state::AppState::new(sfu::SfuClient::new(&cfg));
 
     let api = Router::new()
         .route("/config", get(api::config))

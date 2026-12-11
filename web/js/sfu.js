@@ -1,5 +1,6 @@
-﻿// Client for Cloudflare Realtime SFU, talking through our Rust backend (/api/sessions/...).
-// One RTCPeerConnection per user carries every track we send and receive.
+﻿// Client for the SFU (your own BSFU or Cloudflare Realtime), talking through our Rust
+// backend (/api/sessions/...). One RTCPeerConnection per user carries every track we send
+// and receive.
 
 export class SfuClient {
   /**
@@ -7,10 +8,12 @@ export class SfuClient {
    * @param {string} opts.apiBase   e.g. "" (same origin) or "https://call.example.com"
    * @param {RTCIceServer[]} opts.iceServers
    * @param {(track: MediaStreamTrack, mid: string) => void} opts.onTrack
+   * @param {string} [opts.room]    room name, so everyone in a room lands on the same SFU
    */
-  constructor({ apiBase, iceServers, onTrack }) {
+  constructor({ apiBase, iceServers, onTrack, room }) {
     this.apiBase = apiBase;
     this.onTrack = onTrack;
+    this.room = room;
     this.sessionId = null;
     this.pc = new RTCPeerConnection({ iceServers, bundlePolicy: "max-bundle" });
     this.pc.ontrack = (e) => this.onTrack(e.track, e.transceiver.mid);
@@ -38,7 +41,8 @@ export class SfuClient {
   }
 
   async connect() {
-    const { sessionId } = await this._api("POST", "/sessions/new");
+    const query = this.room ? `?room=${encodeURIComponent(this.room)}` : "";
+    const { sessionId } = await this._api("POST", `/sessions/new${query}`);
     this.sessionId = sessionId;
     return sessionId;
   }
@@ -61,7 +65,7 @@ export class SfuClient {
   }
 
   /**
-   * Send local tracks to Cloudflare.
+   * Send local tracks to the SFU.
    * @param {{track: MediaStreamTrack|null, kind: "audio"|"video", trackName: string}[]} items
    *   `track` may be null to reserve a sender (filled later with replaceTrack).
    * @returns {Promise<{trackName: string, mid: string, transceiver: RTCRtpTransceiver}[]>}
@@ -150,7 +154,7 @@ export class SfuClient {
     }
   }
 
-  /** Apply Cloudflare's SDP: an answer to our offer, or a new offer we must answer. */
+  /** Apply the SFU's SDP: an answer to our offer, or a new offer we must answer. */
   async _applyRemote(res) {
     const sd = res.sessionDescription;
     if (!sd) return;

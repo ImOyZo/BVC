@@ -1,25 +1,79 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+
+/// Credentials for one SFU that speaks the Cloudflare Realtime SFU HTTP API.
+#[derive(Clone, Debug)]
+pub struct SfuCreds {
+    /// API base, e.g. `http://127.0.0.1:9000/v1` (BSFU) or `https://rtc.live.cloudflare.com/v1`.
+    pub base_url: String,
+    pub app_id: String,
+    pub app_token: String,
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    pub cf_app_id: String,
-    pub cf_app_token: String,
+    /// Your own SFU (BSFU). Tried first.
+    pub own_sfu: Option<SfuCreds>,
+    /// Cloudflare Realtime SFU. Fallback when the own SFU is down or not configured.
+    pub cf_sfu: Option<SfuCreds>,
+    /// Cloudflare TURN key (independent of which SFU carries the media).
     pub cf_turn_key_id: Option<String>,
     pub cf_turn_key_token: Option<String>,
     pub port: u16,
     pub web_dir: String,
 }
 
+pub const CLOUDFLARE_BASE: &str = "https://rtc.live.cloudflare.com/v1";
+
 fn opt_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// All three values, or none. Half a configuration is an error, not a silent "off".
+fn creds(base: Option<String>, id_var: &str, token_var: &str) -> Result<Option<SfuCreds>> {
+    match (base, opt_env(id_var), opt_env(token_var)) {
+        (Some(base_url), Some(app_id), Some(app_token)) => Ok(Some(SfuCreds {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            app_id,
+            app_token,
+        })),
+        (_, None, None) => Ok(None),
+        _ => bail!("set both {id_var} and {token_var} (or neither)"),
+    }
 }
 
 impl Config {
     pub fn from_env() -> Result<Self> {
+        let own_base = opt_env("SFU_BASE_URL");
+        let own_sfu = match own_base {
+            Some(_) => Some(
+                creds(own_base, "SFU_APP_ID", "SFU_APP_TOKEN")?.context(
+                    "SFU_BASE_URL is set, so SFU_APP_ID and SFU_APP_TOKEN are required",
+                )?,
+            ),
+            None => {
+                if opt_env("SFU_APP_ID").is_some() || opt_env("SFU_APP_TOKEN").is_some() {
+                    bail!("SFU_APP_ID/SFU_APP_TOKEN are set but SFU_BASE_URL is missing");
+                }
+                None
+            }
+        };
+        // CF_BASE_URL is only for testing the fallback against another Cloudflare-compatible SFU.
+        let cf_base = opt_env("CF_BASE_URL").unwrap_or_else(|| CLOUDFLARE_BASE.to_string());
+        let cf_sfu = creds(Some(cf_base), "CF_APP_ID", "CF_APP_TOKEN")?;
+
+        if own_sfu.is_none() && cf_sfu.is_none() {
+            bail!(
+                "no SFU configured: set SFU_BASE_URL/SFU_APP_ID/SFU_APP_TOKEN (your own SFU) \
+                 and/or CF_APP_ID/CF_APP_TOKEN (Cloudflare) - see .env.example"
+            );
+        }
+
         Ok(Self {
-            cf_app_id: opt_env("CF_APP_ID").context("CF_APP_ID is not set (see .env.example)")?,
-            cf_app_token: opt_env("CF_APP_TOKEN")
-                .context("CF_APP_TOKEN is not set (see .env.example)")?,
+            own_sfu,
+            cf_sfu,
             cf_turn_key_id: opt_env("CF_TURN_KEY_ID"),
             cf_turn_key_token: opt_env("CF_TURN_KEY_TOKEN"),
             port: opt_env("PORT")

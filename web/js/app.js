@@ -243,7 +243,7 @@ async function joinCall(username, room) {
 }
 
 async function setupSfu(cfg) {
-  sfu = new SfuClient({ apiBase: API_BASE, iceServers: cfg.iceServers, onTrack });
+  sfu = new SfuClient({ apiBase: API_BASE, iceServers: cfg.iceServers, onTrack, room: roomName });
   sfu.pc.addEventListener("iceconnectionstatechange", () => {
     if (sfu.pc.iceConnectionState === "failed") toast("Media connection failed", true);
   });

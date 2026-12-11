@@ -1,38 +1,46 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::cloudflare::CloudflareClient;
+use crate::sfu::{Backend, SfuClient};
 
 pub type Shared = Arc<AppState>;
 
 pub struct AppState {
-    pub cf: CloudflareClient,
+    pub sfu: SfuClient,
     pub rooms: Mutex<HashMap<String, Room>>,
-    /// Cloudflare session ids created through this server. Requests for any other
-    /// session id are rejected, so the proxy can't be used against arbitrary sessions.
-    pub sessions: Mutex<HashSet<String>>,
+    /// SFU session ids created through this server, and which SFU holds each. Requests
+    /// for any other session id are rejected, so the proxy can't be used against
+    /// arbitrary sessions.
+    pub sessions: Mutex<HashMap<String, Backend>>,
 }
 
 impl AppState {
-    pub fn new(cf: CloudflareClient) -> Shared {
+    pub fn new(sfu: SfuClient) -> Shared {
         Arc::new(Self {
-            cf,
+            sfu,
             rooms: Mutex::new(HashMap::new()),
-            sessions: Mutex::new(HashSet::new()),
+            sessions: Mutex::new(HashMap::new()),
         })
     }
 
+    pub fn session_backend(&self, id: &str) -> Option<Backend> {
+        self.sessions.lock().unwrap().get(id).copied()
+    }
+
     pub fn owns_session(&self, id: &str) -> bool {
-        self.sessions.lock().unwrap().contains(id)
+        self.session_backend(id).is_some()
     }
 }
 
 #[derive(Default)]
 pub struct Room {
     pub peers: HashMap<String, Peer>,
+    /// The SFU this room's media runs on. Everyone in a room must use the same SFU,
+    /// since tracks can't be pulled across SFUs. Cleared when the room empties.
+    pub backend: Option<Backend>,
 }
 
 pub struct Peer {

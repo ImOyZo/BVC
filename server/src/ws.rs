@@ -1,8 +1,8 @@
 //! Room presence / signaling over WebSocket.
 //!
 //! The media itself never touches this server: browsers send/receive media directly
-//! with Cloudflare's SFU. This socket only tells everyone in a room who is present,
-//! which Cloudflare session + track names each person publishes, mute state, and chat.
+//! with the SFU (your own or Cloudflare's). This socket only tells everyone in a room who
+//! is present, which SFU session + track names each person publishes, mute state, and chat.
 
 use axum::{
     extract::{
