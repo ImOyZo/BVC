@@ -1,0 +1,604 @@
+import { SfuClient } from "./sfu.js";
+
+// The desktop app can set this before loading to point at a hosted backend.
+const API_BASE = window.CALLAPP_API_BASE ?? "";
+const $ = (id) => document.getElementById(id);
+
+// ---------------------------------------------------------------- icons
+const svg = (body) =>
+  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+const MIC = '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/>';
+const CAM = '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="M22 8l-6 4 6 4V8z"/>';
+const SLASH = '<line x1="3" y1="3" x2="21" y2="21"/>';
+const ICON = {
+  mic: svg(MIC),
+  micOff: svg(MIC + SLASH),
+  cam: svg(CAM),
+  camOff: svg(CAM + SLASH),
+  screen: svg('<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>'),
+  chat: svg('<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'),
+  leave: svg('<path d="M10.7 13.3a16 16 0 0 0 3.4 2.6l1.3-1.3a2 2 0 0 1 2.1-.4 12.8 12.8 0 0 0 2.8.7 2 2 0 0 1 1.7 2v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.4 19.4 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7 12.8 12.8 0 0 0 .7 2.8 2 2 0 0 1-.5 2.1L8.1 9.9"/><line x1="22" y1="2" x2="2" y2="22"/>'),
+};
+
+// ---------------------------------------------------------------- helpers
+function toast(text, isError = false) {
+  const el = document.createElement("div");
+  el.className = "toast" + (isError ? " err" : "");
+  el.textContent = text;
+  $("toasts").append(el);
+  setTimeout(() => el.remove(), 3600);
+}
+
+function colorFor(name) {
+  let h = 0;
+  for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360;
+  return `hsl(${h} 55% 45%)`;
+}
+
+const AUDIO_CONSTRAINTS = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+const VIDEO_CONSTRAINTS = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
+
+async function acquire(kind) {
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({
+      [kind]: kind === "audio" ? AUDIO_CONSTRAINTS : VIDEO_CONSTRAINTS,
+    });
+    return s.getTracks()[0];
+  } catch (e) {
+    console.warn(`getUserMedia(${kind}) failed`, e);
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- local media
+const prefs = { micOn: localStorage.micOn !== "false", camOn: localStorage.camOn !== "false" };
+const local = { audio: null, video: null };
+let audioTx = null; // RTCRtpTransceiver for mic, set once in the call
+let videoTx = null; // RTCRtpTransceiver for camera
+let selfTile = null;
+
+function renderToggle(btn, on, onIcon, offIcon) {
+  btn.innerHTML = on ? onIcon : offIcon;
+  btn.classList.toggle("off", !on);
+}
+
+function renderMediaButtons() {
+  for (const id of ["preview-mic", "btn-mic"]) renderToggle($(id), prefs.micOn, ICON.mic, ICON.micOff);
+  for (const id of ["preview-cam", "btn-cam"]) renderToggle($(id), prefs.camOn, ICON.cam, ICON.camOff);
+  $("preview-off").classList.toggle("hidden", prefs.camOn && !!local.video);
+  const pv = $("preview-video");
+  pv.srcObject = local.video ? new MediaStream([local.video]) : null;
+  if (selfTile) {
+    selfTile.setMic(prefs.micOn);
+    selfTile.setCam(prefs.camOn && !!local.video);
+    selfTile.video.srcObject = local.video ? new MediaStream([local.video]) : null;
+  }
+  localStorage.micOn = prefs.micOn;
+  localStorage.camOn = prefs.camOn;
+}
+
+async function toggleMic() {
+  prefs.micOn = !prefs.micOn;
+  if (prefs.micOn && !local.audio) {
+    local.audio = await acquire("audio");
+    if (!local.audio) {
+      prefs.micOn = false;
+      toast("Microphone not available or permission denied", true);
+    } else if (audioTx) {
+      await audioTx.sender.replaceTrack(local.audio);
+      if (selfTile) speaking.watch("self", local.audio, selfTile.el);
+    }
+  }
+  if (local.audio) local.audio.enabled = prefs.micOn;
+  renderMediaButtons();
+  sendState();
+}
+
+async function toggleCam() {
+  if (prefs.camOn) {
+    prefs.camOn = false;
+    local.video?.stop();
+    local.video = null;
+    if (videoTx) await videoTx.sender.replaceTrack(null);
+  } else {
+    const t = await acquire("video");
+    if (!t) {
+      toast("Camera not available or permission denied", true);
+      return;
+    }
+    local.video = t;
+    prefs.camOn = true;
+    if (videoTx) await videoTx.sender.replaceTrack(t);
+  }
+  renderMediaButtons();
+  sendState();
+}
+
+// ---------------------------------------------------------------- speaking indicator
+const speaking = {
+  ctx: null,
+  items: new Map(), // key -> { analyser, el, buf }
+  start() {
+    this.ctx = new AudioContext();
+    setInterval(() => {
+      for (const it of this.items.values()) {
+        it.analyser.getByteTimeDomainData(it.buf);
+        let sum = 0;
+        for (const v of it.buf) sum += (v - 128) ** 2;
+        const rms = Math.sqrt(sum / it.buf.length);
+        it.el.classList.toggle("speaking", rms > 6 && it.enabled());
+      }
+    }, 150);
+  },
+  watch(key, track, el, enabled = () => track.enabled) {
+    if (!this.ctx) return;
+    this.unwatch(key);
+    const src = this.ctx.createMediaStreamSource(new MediaStream([track]));
+    const analyser = this.ctx.createAnalyser();
+    analyser.fftSize = 512;
+    src.connect(analyser);
+    this.items.set(key, { analyser, src, el, enabled, buf: new Uint8Array(analyser.fftSize) });
+  },
+  unwatch(key) {
+    const it = this.items.get(key);
+    if (!it) return;
+    it.src.disconnect();
+    it.el.classList.remove("speaking");
+    this.items.delete(key);
+  },
+};
+
+// ---------------------------------------------------------------- tiles & layout
+function createTile(name, { self = false, screen = false } = {}) {
+  const el = document.createElement("div");
+  el.className = "tile" + (self ? " self" : "") + (screen ? " screen" : "");
+  el.innerHTML = `<video autoplay playsinline muted></video>
+    <div class="avatar"><span></span></div>
+    <div class="name"><span class="mic"></span><span class="label"></span></div>`;
+  const video = el.querySelector("video");
+  const avatar = el.querySelector(".avatar span");
+  avatar.textContent = (name.trim()[0] || "?").toUpperCase();
+  avatar.style.background = colorFor(name);
+  el.querySelector(".label").textContent = screen ? `${name}'s screen` : self ? `${name} (you)` : name;
+  const micEl = el.querySelector(".mic");
+  (screen ? $("spotlight") : $("grid")).append(el);
+  updateLayout();
+  return {
+    el,
+    video,
+    setMic(on) { micEl.innerHTML = on || screen ? "" : ICON.micOff; },
+    setCam(on) { el.classList.toggle("cam-off", !on); },
+    remove() { el.remove(); updateLayout(); },
+  };
+}
+
+function updateLayout() {
+  const n = $("grid").children.length;
+  const cols = n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : 4;
+  $("grid").style.setProperty("--cols", cols);
+  $("stage").classList.toggle("has-spotlight", $("spotlight").children.length > 0);
+  $("people-count").textContent = `${peers.size + 1} in call`;
+}
+
+// ---------------------------------------------------------------- call state
+let ws = null;
+let sfu = null;
+let selfId = null;
+let roomName = null;
+let myName = null;
+let sfuReady = null;
+let screenShare = null; // { stream, mids, trackNames, tile }
+let screenCounter = 0;
+let leaving = false;
+
+/** peerId -> { info, tile, audioEl, screenTile, screenAudioEl, pulled: Map<trackName,{mid,kind}>, chain, retries } */
+const peers = new Map();
+/** mid -> { peerId, kind } for tracks we receive */
+const midMap = new Map();
+
+function send(msg) {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+}
+function sendState() {
+  send({ type: "state", micOn: prefs.micOn && !!local.audio, camOn: prefs.camOn && !!local.video });
+}
+
+async function joinCall(username, room) {
+  myName = username;
+  roomName = room;
+  localStorage.username = username;
+  history.replaceState(null, "", `/room/${encodeURIComponent(room)}`);
+
+  const cfg = await fetch(`${API_BASE}/api/config`).then((r) => {
+    if (!r.ok) throw new Error(`Server error ${r.status}`);
+    return r.json();
+  });
+
+  const wsUrl = new URL(`${API_BASE || location.origin}/api/rooms/${encodeURIComponent(room)}/ws`);
+  wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
+  wsUrl.searchParams.set("username", username);
+  ws = new WebSocket(wsUrl);
+
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    ws.onerror = () => reject(new Error("Could not connect to the server"));
+  });
+  ws.onerror = null;
+  ws.onclose = () => {
+    if (leaving) return;
+    toast("Disconnected from the server", true);
+    setTimeout(() => location.assign(`/room/${encodeURIComponent(roomName)}`), 1500);
+  };
+  ws.onmessage = (e) => handleServerMsg(JSON.parse(e.data), cfg);
+  setInterval(() => send({ type: "ping" }), 25000);
+
+  // Switch UI.
+  $("lobby").classList.add("hidden");
+  $("call").classList.remove("hidden");
+  $("room-name").textContent = room;
+  speaking.start();
+  selfTile = createTile(username, { self: true });
+  renderMediaButtons();
+  if (local.audio) speaking.watch("self", local.audio, selfTile.el);
+}
+
+async function setupSfu(cfg) {
+  sfu = new SfuClient({ apiBase: API_BASE, iceServers: cfg.iceServers, onTrack });
+  sfu.pc.addEventListener("iceconnectionstatechange", () => {
+    if (sfu.pc.iceConnectionState === "failed") toast("Media connection failed", true);
+  });
+  await sfu.connect();
+  if (local.audio) local.audio.enabled = prefs.micOn;
+  const pushed = await sfu.pushTracks([
+    { track: local.audio, kind: "audio", trackName: `${selfId}-audio` },
+    { track: local.video, kind: "video", trackName: `${selfId}-video` },
+  ]);
+  audioTx = pushed[0].transceiver;
+  videoTx = pushed[1].transceiver;
+  await sfu.waitForConnected();
+  send({
+    type: "publish",
+    sessionId: sfu.sessionId,
+    tracks: [
+      { trackName: `${selfId}-audio`, kind: "audio" },
+      { trackName: `${selfId}-video`, kind: "video" },
+    ],
+  });
+  sendState();
+}
+
+function handleServerMsg(msg, cfg) {
+  switch (msg.type) {
+    case "welcome":
+      selfId = msg.selfId;
+      sfuReady = setupSfu(cfg).catch((e) => {
+        console.error(e);
+        toast(`Could not start media: ${e.message}`, true);
+        throw e;
+      });
+      for (const info of msg.peers) queueSync(addPeer(info));
+      break;
+    case "peer-joined":
+      addPeer(msg.peer);
+      toast(`${msg.peer.username} joined`);
+      break;
+    case "peer-updated": {
+      const peer = peers.get(msg.peer.id) ?? addPeer(msg.peer);
+      peer.info = msg.peer;
+      applyInfo(peer);
+      queueSync(peer);
+      break;
+    }
+    case "peer-left":
+      removePeer(msg.peerId);
+      break;
+    case "chat":
+      appendChat(msg.from, msg.text, msg.ts);
+      break;
+    case "error":
+      toast(msg.message, true);
+      break;
+  }
+}
+
+function addPeer(info) {
+  const tile = createTile(info.username);
+  const audioEl = new Audio();
+  audioEl.autoplay = true;
+  const peer = {
+    info, tile, audioEl,
+    screenTile: null, screenAudioEl: null,
+    pulled: new Map(), chain: Promise.resolve(), retries: 0,
+  };
+  peers.set(info.id, peer);
+  applyInfo(peer);
+  updateLayout();
+  return peer;
+}
+
+function applyInfo(peer) {
+  peer.tile.setMic(peer.info.micOn);
+  peer.tile.setCam(peer.info.camOn);
+}
+
+function removePeer(id) {
+  const peer = peers.get(id);
+  if (!peer) return;
+  peers.delete(id);
+  const mids = [...peer.pulled.values()].map((p) => p.mid);
+  for (const [, p] of peer.pulled) detach(peer, p.kind);
+  peer.pulled.clear();
+  mids.forEach((m) => midMap.delete(m));
+  sfu?.closeTracks(mids).catch((e) => console.warn("close tracks", e));
+  speaking.unwatch(id);
+  peer.audioEl.srcObject = null;
+  peer.tile.remove();
+  updateLayout();
+  toast(`${peer.info.username} left`);
+}
+
+// Pull/close a peer's tracks so what we receive matches what they publish.
+function queueSync(peer) {
+  peer.chain = peer.chain.then(() => syncPeer(peer)).catch((e) => console.warn("sync", e));
+}
+
+async function syncPeer(peer) {
+  try { await sfuReady; } catch { return; }
+  if (peers.get(peer.info.id) !== peer) return;
+  const { sessionId, tracks } = peer.info;
+  const wanted = sessionId ? tracks : [];
+  const wantedNames = new Set(wanted.map((t) => t.trackName));
+
+  const toClose = [];
+  for (const [name, p] of peer.pulled) {
+    if (!wantedNames.has(name)) {
+      toClose.push(p.mid);
+      peer.pulled.delete(name);
+      midMap.delete(p.mid);
+      detach(peer, p.kind);
+    }
+  }
+  if (toClose.length) await sfu.closeTracks(toClose);
+
+  const toPull = wanted.filter((t) => !peer.pulled.has(t.trackName));
+  if (!toPull.length) return;
+
+  const results = await sfu.pullTracks(
+    toPull.map((t) => ({ sessionId, trackName: t.trackName })),
+    (mid, r) => {
+      const t = toPull.find((x) => x.trackName === r.trackName);
+      midMap.set(mid, { peerId: peer.info.id, kind: t.kind });
+      peer.pulled.set(t.trackName, { mid, kind: t.kind });
+    }
+  );
+
+  // Peer left while we were pulling: drop what we just added.
+  if (peers.get(peer.info.id) !== peer) {
+    const mids = [...peer.pulled.values()].map((p) => p.mid);
+    peer.pulled.clear();
+    await sfu.closeTracks(mids);
+    return;
+  }
+
+  const failed = results.filter((r) => r.error);
+  if (failed.length && peer.retries < 5) {
+    peer.retries++;
+    console.warn("pull failed, retrying", failed);
+    setTimeout(() => queueSync(peer), 1000 * peer.retries);
+  } else {
+    peer.retries = 0;
+  }
+}
+
+function onTrack(track, mid) {
+  const m = midMap.get(mid);
+  const peer = m && peers.get(m.peerId);
+  if (!peer) return;
+  switch (m.kind) {
+    case "audio":
+      peer.audioEl.srcObject = new MediaStream([track]);
+      peer.audioEl.play().catch(() => {});
+      speaking.watch(peer.info.id, track, peer.tile.el, () => peer.info.micOn);
+      break;
+    case "video":
+      peer.tile.video.srcObject = new MediaStream([track]);
+      break;
+    case "screen":
+      peer.screenTile ??= createTile(peer.info.username, { screen: true });
+      peer.screenTile.video.srcObject = new MediaStream([track]);
+      break;
+    case "screen-audio":
+      peer.screenAudioEl ??= Object.assign(new Audio(), { autoplay: true });
+      peer.screenAudioEl.srcObject = new MediaStream([track]);
+      peer.screenAudioEl.play().catch(() => {});
+      break;
+  }
+}
+
+function detach(peer, kind) {
+  if (kind === "screen") {
+    peer.screenTile?.remove();
+    peer.screenTile = null;
+  } else if (kind === "screen-audio" && peer.screenAudioEl) {
+    peer.screenAudioEl.srcObject = null;
+    peer.screenAudioEl = null;
+  } else if (kind === "audio") {
+    speaking.unwatch(peer.info.id);
+    peer.audioEl.srcObject = null;
+  } else if (kind === "video") {
+    peer.tile.video.srcObject = null;
+  }
+}
+
+// ---------------------------------------------------------------- screen share
+async function toggleScreen() {
+  if (screenShare) return stopScreen();
+  if (!navigator.mediaDevices.getDisplayMedia) {
+    toast("Screen sharing is not supported in this browser", true);
+    return;
+  }
+  try { await sfuReady; } catch { return; }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: true });
+  } catch {
+    return; // user cancelled
+  }
+  const n = ++screenCounter;
+  const v = stream.getVideoTracks()[0];
+  const a = stream.getAudioTracks()[0];
+  const items = [{ track: v, kind: "video", trackName: `${selfId}-screen-${n}`, k: "screen" }];
+  if (a) items.push({ track: a, kind: "audio", trackName: `${selfId}-screenaudio-${n}`, k: "screen-audio" });
+
+  const tile = createTile(myName, { self: true, screen: true });
+  tile.video.srcObject = new MediaStream([v]);
+  screenShare = { stream, mids: [], trackNames: items.map((i) => i.trackName), tile };
+  $("btn-screen").classList.add("active");
+  v.addEventListener("ended", stopScreen);
+
+  try {
+    const pushed = await sfu.pushTracks(items);
+    screenShare.mids = pushed.map((p) => p.mid);
+    send({
+      type: "publish",
+      sessionId: sfu.sessionId,
+      tracks: items.map((i) => ({ trackName: i.trackName, kind: i.k })),
+    });
+  } catch (e) {
+    toast(`Screen share failed: ${e.message}`, true);
+    stopScreen();
+  }
+}
+
+async function stopScreen() {
+  const s = screenShare;
+  if (!s) return;
+  screenShare = null;
+  $("btn-screen").classList.remove("active");
+  s.stream.getTracks().forEach((t) => t.stop());
+  s.tile.remove();
+  send({ type: "unpublish", trackNames: s.trackNames });
+  if (s.mids.length) await sfu.closeTracks(s.mids).catch((e) => console.warn(e));
+}
+
+// ---------------------------------------------------------------- chat
+let unread = 0;
+function appendChat(from, text, ts) {
+  const el = document.createElement("div");
+  el.className = "chat-msg";
+  const who = document.createElement("div");
+  who.className = "who";
+  who.textContent = from.id === selfId ? "You" : from.username;
+  who.style.color = colorFor(from.username);
+  const time = document.createElement("time");
+  time.textContent = new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  who.append(time);
+  const body = document.createElement("div");
+  body.className = "text";
+  body.textContent = text;
+  el.append(who, body);
+  const log = $("chat-log");
+  log.append(el);
+  log.scrollTop = log.scrollHeight;
+  if ($("chat").classList.contains("hidden") && from.id !== selfId) {
+    unread++;
+    $("chat-badge").textContent = unread;
+    $("chat-badge").classList.remove("hidden");
+  }
+}
+
+function toggleChat(show = $("chat").classList.contains("hidden")) {
+  $("chat").classList.toggle("hidden", !show);
+  $("btn-chat").classList.toggle("active", show);
+  if (show) {
+    unread = 0;
+    $("chat-badge").classList.add("hidden");
+    $("chat-input").focus();
+  }
+}
+
+// ---------------------------------------------------------------- leave
+function leave() {
+  leaving = true;
+  ws?.close();
+  sfu?.close();
+  screenShare?.stream.getTracks().forEach((t) => t.stop());
+  local.audio?.stop();
+  local.video?.stop();
+  location.assign("/");
+}
+
+// ---------------------------------------------------------------- wiring
+function initLobby() {
+  $("btn-screen").innerHTML = ICON.screen;
+  $("btn-chat").insertAdjacentHTML("afterbegin", ICON.chat);
+  $("btn-leave").innerHTML = ICON.leave;
+
+  $("username").value = localStorage.username || "";
+  const m = location.pathname.match(/^\/room\/([^/]+)/);
+  $("room").value = m
+    ? decodeURIComponent(m[1])
+    : new URLSearchParams(location.search).get("room") ||
+      `room-${Math.random().toString(36).slice(2, 8)}`;
+  ($("username").value ? $("join-btn") : $("username")).focus();
+
+  $("preview-mic").onclick = $("btn-mic").onclick = toggleMic;
+  $("preview-cam").onclick = $("btn-cam").onclick = toggleCam;
+  $("btn-screen").onclick = toggleScreen;
+  $("btn-chat").onclick = () => toggleChat();
+  $("chat-close").onclick = () => toggleChat(false);
+  $("btn-leave").onclick = leave;
+  $("copy-link").onclick = async () => {
+    await navigator.clipboard.writeText(`${location.origin}/room/${encodeURIComponent(roomName)}`);
+    toast("Invite link copied");
+  };
+
+  $("chat-form").onsubmit = (e) => {
+    e.preventDefault();
+    const text = $("chat-input").value.trim();
+    if (!text) return;
+    send({ type: "chat", text });
+    $("chat-input").value = "";
+  };
+
+  $("join-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const username = $("username").value.trim();
+    const room = $("room").value.trim();
+    if (!username || !room) return;
+    $("join-btn").disabled = true;
+    $("lobby-error").textContent = "";
+    try {
+      await joinCall(username, room);
+    } catch (err) {
+      console.error(err);
+      $("lobby-error").textContent = err.message;
+      $("join-btn").disabled = false;
+    }
+  };
+
+  document.addEventListener("keydown", (e) => {
+    if ($("call").classList.contains("hidden")) return;
+    if (e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "m" || e.key === "M") toggleMic();
+    if (e.key === "v" || e.key === "V") toggleCam();
+  });
+  window.addEventListener("beforeunload", () => { leaving = true; });
+
+  renderMediaButtons();
+}
+
+async function initMedia() {
+  // Ask for both devices up front; whatever is granted is reused in the call.
+  [local.audio, local.video] = await Promise.all([
+    acquire("audio"),
+    prefs.camOn ? acquire("video") : Promise.resolve(null),
+  ]);
+  if (!local.audio) prefs.micOn = false;
+  if (!local.video) prefs.camOn = false;
+  if (local.audio) local.audio.enabled = prefs.micOn;
+  renderMediaButtons();
+}
+
+initLobby();
+initMedia();

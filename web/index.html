@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BVC — voice & video calls</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <!-- ============ Lobby ============ -->
+  <main id="lobby" class="screen">
+    <div class="lobby-card">
+      <div class="preview">
+        <video id="preview-video" autoplay playsinline muted></video>
+        <div id="preview-off" class="preview-off hidden">Camera is off</div>
+        <div class="preview-controls">
+          <button id="preview-mic" class="ctl" title="Toggle microphone"></button>
+          <button id="preview-cam" class="ctl" title="Toggle camera"></button>
+        </div>
+      </div>
+      <form id="join-form" class="join-form" autocomplete="off">
+        <h1>BVC</h1>
+        <p class="muted">Voice, video & screen sharing. Pick a name and a room.</p>
+        <label>Your name
+          <input id="username" maxlength="32" required placeholder="e.g. Alex" />
+        </label>
+        <label>Room
+          <input id="room" maxlength="64" required pattern="[A-Za-z0-9_\-]+"
+                 title="Letters, digits, - and _ only" placeholder="e.g. team-standup" />
+        </label>
+        <button id="join-btn" class="primary" type="submit">Join room</button>
+        <p id="lobby-error" class="error"></p>
+      </form>
+    </div>
+  </main>
+
+  <!-- ============ Call ============ -->
+  <main id="call" class="screen hidden">
+    <header class="call-header">
+      <div class="room-title"><span class="dot"></span><span id="room-name"></span></div>
+      <div class="header-right">
+        <span id="people-count" class="muted"></span>
+        <button id="copy-link" class="ghost">Copy invite link</button>
+      </div>
+    </header>
+
+    <section class="call-body">
+      <div id="stage" class="stage">
+        <div id="spotlight" class="spotlight"></div>
+        <div id="grid" class="grid"></div>
+      </div>
+      <aside id="chat" class="chat hidden">
+        <div class="chat-head">Chat <button id="chat-close" class="ghost small">✕</button></div>
+        <div id="chat-log" class="chat-log"></div>
+        <form id="chat-form" class="chat-form" autocomplete="off">
+          <input id="chat-input" maxlength="2000" placeholder="Send a message…" />
+        </form>
+      </aside>
+    </section>
+
+    <footer class="controls">
+      <button id="btn-mic" class="ctl" title="Mute / unmute (M)"></button>
+      <button id="btn-cam" class="ctl" title="Camera on / off (V)"></button>
+      <button id="btn-screen" class="ctl" title="Share screen"></button>
+      <button id="btn-chat" class="ctl" title="Chat"><span id="chat-badge" class="badge hidden"></span></button>
+      <button id="btn-leave" class="ctl leave" title="Leave call"></button>
+    </footer>
+  </main>
+
+  <div id="toasts" class="toasts"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

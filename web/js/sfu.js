@@ -1,0 +1,174 @@
+﻿// Client for Cloudflare Realtime SFU, talking through our Rust backend (/api/sessions/...).
+// One RTCPeerConnection per user carries every track we send and receive.
+
+export class SfuClient {
+  /**
+   * @param {object} opts
+   * @param {string} opts.apiBase   e.g. "" (same origin) or "https://call.example.com"
+   * @param {RTCIceServer[]} opts.iceServers
+   * @param {(track: MediaStreamTrack, mid: string) => void} opts.onTrack
+   */
+  constructor({ apiBase, iceServers, onTrack }) {
+    this.apiBase = apiBase;
+    this.onTrack = onTrack;
+    this.sessionId = null;
+    this.pc = new RTCPeerConnection({ iceServers, bundlePolicy: "max-bundle" });
+    this.pc.ontrack = (e) => this.onTrack(e.track, e.transceiver.mid);
+    // All SDP negotiations must run one at a time on a single peer connection.
+    this._queue = Promise.resolve();
+  }
+
+  _serial(fn) {
+    const run = this._queue.then(fn, fn);
+    this._queue = run.catch(() => {});
+    return run;
+  }
+
+  async _api(method, path, body) {
+    const res = await fetch(`${this.apiBase}/api${path}`, {
+      method,
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || json.errorCode) {
+      throw new Error(json.errorDescription || json.errorCode || `HTTP ${res.status}`);
+    }
+    return json;
+  }
+
+  async connect() {
+    const { sessionId } = await this._api("POST", "/sessions/new");
+    this.sessionId = sessionId;
+    return sessionId;
+  }
+
+  /** Resolve once ICE is connected (or after timeoutMs). */
+  waitForConnected(timeoutMs = 8000) {
+    const pc = this.pc;
+    const ok = () => ["connected", "completed"].includes(pc.iceConnectionState);
+    if (ok()) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        pc.removeEventListener("iceconnectionstatechange", check);
+        clearTimeout(t);
+        resolve();
+      };
+      const check = () => ok() && done();
+      const t = setTimeout(done, timeoutMs);
+      pc.addEventListener("iceconnectionstatechange", check);
+    });
+  }
+
+  /**
+   * Send local tracks to Cloudflare.
+   * @param {{track: MediaStreamTrack|null, kind: "audio"|"video", trackName: string}[]} items
+   *   `track` may be null to reserve a sender (filled later with replaceTrack).
+   * @returns {Promise<{trackName: string, mid: string, transceiver: RTCRtpTransceiver}[]>}
+   */
+  pushTracks(items) {
+    return this._serial(async () => {
+      const transceivers = items.map((it) =>
+        this.pc.addTransceiver(it.track ?? it.kind, { direction: "sendonly" })
+      );
+      await this.pc.setLocalDescription(await this.pc.createOffer());
+      const res = await this._offerOrRollback(() =>
+        this._api("POST", `/sessions/${this.sessionId}/tracks/new`, {
+          sessionDescription: { type: "offer", sdp: this.pc.localDescription.sdp },
+          tracks: transceivers.map((t, i) => ({
+            location: "local",
+            mid: t.mid,
+            trackName: items[i].trackName,
+          })),
+        })
+      );
+      await this._applyRemote(res);
+      return transceivers.map((t, i) => ({
+        trackName: items[i].trackName,
+        mid: t.mid,
+        transceiver: t,
+      }));
+    });
+  }
+
+  /**
+   * Receive tracks another participant published.
+   * `beforeTrack(mid, item)` is called for each track before media arrives so the caller
+   * can map the mid to a participant before `onTrack` fires.
+   * @param {{sessionId: string, trackName: string}[]} items
+   * @returns {Promise<{trackName: string, sessionId: string, mid?: string, error?: string}[]>}
+   */
+  pullTracks(items, beforeTrack) {
+    return this._serial(async () => {
+      const res = await this._api("POST", `/sessions/${this.sessionId}/tracks/new`, {
+        tracks: items.map((it) => ({
+          location: "remote",
+          sessionId: it.sessionId,
+          trackName: it.trackName,
+        })),
+      });
+      const results = (res.tracks || []).map((t) => ({
+        trackName: t.trackName,
+        sessionId: t.sessionId,
+        mid: t.errorCode ? undefined : t.mid,
+        error: t.errorCode ? t.errorDescription || t.errorCode : undefined,
+      }));
+      for (const r of results) if (r.mid) beforeTrack?.(r.mid, r);
+      await this._applyRemote(res);
+      return results;
+    });
+  }
+
+  /** Stop sending/receiving the tracks on these mids. */
+  closeTracks(mids) {
+    if (!mids.length) return Promise.resolve();
+    return this._serial(async () => {
+      for (const t of this.pc.getTransceivers()) {
+        if (mids.includes(t.mid) && t.currentDirection !== "stopped") t.stop();
+      }
+      await this.pc.setLocalDescription(await this.pc.createOffer());
+      const res = await this._offerOrRollback(() =>
+        this._api("PUT", `/sessions/${this.sessionId}/tracks/close`, {
+          tracks: mids.map((mid) => ({ mid })),
+          sessionDescription: { type: "offer", sdp: this.pc.localDescription.sdp },
+          force: false,
+        })
+      );
+      await this._applyRemote(res);
+    });
+  }
+
+  /** Run the API call for a local offer; if it fails, roll back so the next negotiation can run. */
+  async _offerOrRollback(call) {
+    try {
+      return await call();
+    } catch (e) {
+      if (this.pc.signalingState === "have-local-offer") {
+        await this.pc.setLocalDescription({ type: "rollback" }).catch(() => {});
+      }
+      throw e;
+    }
+  }
+
+  /** Apply Cloudflare's SDP: an answer to our offer, or a new offer we must answer. */
+  async _applyRemote(res) {
+    const sd = res.sessionDescription;
+    if (!sd) return;
+    if (sd.type === "answer") {
+      await this.pc.setRemoteDescription(sd);
+    } else if (sd.type === "offer") {
+      await this.pc.setRemoteDescription(sd);
+      await this.pc.setLocalDescription(await this.pc.createAnswer());
+      const r = await this._api("PUT", `/sessions/${this.sessionId}/renegotiate`, {
+        sessionDescription: { type: "answer", sdp: this.pc.localDescription.sdp },
+      });
+      if (r.sessionDescription?.type === "answer") {
+        await this.pc.setRemoteDescription(r.sessionDescription);
+      }
+    }
+  }
+
+  close() {
+    this.pc.close();
+  }
+}

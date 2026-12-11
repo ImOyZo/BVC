@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["server"]
+# The desktop app will be added here later as another member (e.g. "desktop").
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"

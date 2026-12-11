@@ -1,0 +1,56 @@
+mod api;
+mod cloudflare;
+mod config;
+mod state;
+mod ws;
+
+use axum::{
+    routing::{get, post, put},
+    Router,
+};
+use tower_http::{
+    cors::CorsLayer,
+    services::{ServeDir, ServeFile},
+    trace::TraceLayer,
+};
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let _ = dotenvy::dotenv();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tower_http=warn".into()),
+        )
+        .init();
+
+    let cfg = config::Config::from_env()?;
+    let state = state::AppState::new(cloudflare::CloudflareClient::new(&cfg));
+
+    let api = Router::new()
+        .route("/config", get(api::config))
+        .route("/sessions/new", post(api::new_session))
+        .route("/sessions/{id}", get(api::get_session))
+        .route("/sessions/{id}/tracks/new", post(api::new_tracks))
+        .route("/sessions/{id}/renegotiate", put(api::renegotiate))
+        .route("/sessions/{id}/tracks/close", put(api::close_tracks))
+        .route("/rooms/{room}/ws", get(ws::ws_handler));
+
+    // Web client: any unknown path (e.g. /room/abc) falls back to index.html.
+    let index = format!("{}/index.html", cfg.web_dir);
+    let static_files = ServeDir::new(&cfg.web_dir).fallback(ServeFile::new(index));
+
+    let app = Router::new()
+        .nest("/api", api)
+        .fallback_service(static_files)
+        // Permissive CORS so the future desktop app (different origin) can call the API.
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state);
+
+    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], cfg.port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("listening on http://localhost:{}", cfg.port);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
