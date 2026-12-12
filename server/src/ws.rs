@@ -7,7 +7,7 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket},
-        Path, Query, State, WebSocketUpgrade,
+        Path, State, WebSocketUpgrade,
     },
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -17,12 +17,8 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 
+use crate::auth::AuthUser;
 use crate::state::{Peer, PeerInfo, Shared, TrackInfo};
-
-#[derive(Deserialize)]
-pub struct JoinQuery {
-    username: String,
-}
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -51,15 +47,11 @@ pub fn valid_room(room: &str) -> bool {
 }
 
 pub async fn ws_handler(
+    user: AuthUser,
     ws: WebSocketUpgrade,
     Path(room): Path<String>,
-    Query(q): Query<JoinQuery>,
     State(state): State<Shared>,
 ) -> Response {
-    let username = q.username.trim().to_string();
-    if username.is_empty() || username.chars().count() > 32 {
-        return (StatusCode::BAD_REQUEST, "username must be 1-32 characters").into_response();
-    }
     if !valid_room(&room) {
         return (
             StatusCode::BAD_REQUEST,
@@ -67,17 +59,17 @@ pub async fn ws_handler(
         )
             .into_response();
     }
-    ws.on_upgrade(move |socket| handle_socket(socket, state, room, username))
+    ws.on_upgrade(move |socket| handle_socket(socket, state, room, user))
 }
 
-async fn handle_socket(socket: WebSocket, state: Shared, room_id: String, username: String) {
+async fn handle_socket(socket: WebSocket, state: Shared, room_id: String, user: AuthUser) {
     let peer_id = uuid::Uuid::new_v4().to_string();
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
     let info = PeerInfo {
         id: peer_id.clone(),
-        username: username.clone(),
+        username: user.display_name.clone(),
         session_id: None,
         tracks: vec![],
         mic_on: true,
@@ -97,9 +89,9 @@ async fn handle_socket(socket: WebSocket, state: Shared, room_id: String, userna
             &json!({ "type": "peer-joined", "peer": info }).to_string(),
             None,
         );
-        room.peers.insert(peer_id.clone(), Peer { info, tx });
+        room.peers.insert(peer_id.clone(), Peer { user_id: user.id, info, tx });
     }
-    tracing::info!(room = %room_id, peer = %peer_id, %username, "joined");
+    tracing::info!(room = %room_id, peer = %peer_id, username = %user.username, "joined");
 
     // Writer task: forward queued messages to the socket.
     let mut writer = tokio::spawn(async move {
@@ -164,7 +156,7 @@ fn handle_client_msg(state: &Shared, room_id: &str, peer_id: &str, msg: ClientMs
         };
         match msg {
             ClientMsg::Publish { session_id, tracks } => {
-                if !state.owns_session(&session_id) {
+                if !state.owns_session(peer.user_id, &session_id) {
                     let _ = peer.tx.send(
                         json!({ "type": "error", "message": "unknown session" }).to_string(),
                     );

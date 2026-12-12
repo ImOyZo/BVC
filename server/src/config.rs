@@ -9,8 +9,23 @@ pub struct SfuCreds {
     pub app_token: String,
 }
 
-#[derive(Clone, Debug)]
+/// MySQL/MariaDB connection. No Debug, so the password can't end up in a log.
+#[derive(Clone)]
+pub struct DbConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub database: String,
+    /// Path to the CA certificate (PEM) the database server's certificate is checked with.
+    pub ca_cert: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct Config {
+    pub db: DbConfig,
+    /// Take client addresses from X-Forwarded-For (only when behind your own proxy).
+    pub trust_proxy: bool,
     /// Your own SFU (BSFU). Tried first.
     pub own_sfu: Option<SfuCreds>,
     /// Cloudflare Realtime SFU. Fallback when the own SFU is down or not configured.
@@ -71,7 +86,24 @@ impl Config {
             );
         }
 
+        let required =
+            |name: &str| opt_env(name).with_context(|| format!("{name} is not set (see .env.example)"));
+        let db = DbConfig {
+            host: required("DB_HOST")?,
+            port: opt_env("DB_PORT")
+                .map(|p| p.parse())
+                .transpose()
+                .context("DB_PORT must be a number")?
+                .unwrap_or(3306),
+            username: required("DB_USERNAME")?,
+            password: std::env::var("DB_PASSWORD").unwrap_or_default(),
+            database: required("DB_DATABASE")?,
+            ca_cert: opt_env("CA_CERT"),
+        };
+
         Ok(Self {
+            db,
+            trust_proxy: matches!(opt_env("TRUST_PROXY").as_deref(), Some("1" | "true")),
             own_sfu,
             cf_sfu,
             cf_turn_key_id: opt_env("CF_TURN_KEY_ID"),

@@ -63,6 +63,11 @@ button.ghost {
 button.ghost:hover { background: var(--panel-2); }
 button.ghost.small { padding: 2px 8px; border: 0; }
 
+/* ---------- Log in / register ---------- */
+#auth { display: grid; place-items: center; padding: 24px; }
+.auth-card { width: min(380px, 100%); }
+button.link { background: none; border: 0; padding: 0; color: #8ea1ff; text-decoration: underline; }
+
 /* ---------- Control buttons ---------- */
 .ctl {
   position: relative; width: 52px; height: 52px; border-radius: 50%; border: 0;

@@ -16,3 +16,6 @@ uuid = { version = "1", features = ["v4"] }
 futures-util = "0.3"
 dotenvy = "0.15"
 anyhow = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "mysql"] }
+argon2 = { version = "0.5", features = ["std"] }
+sha2 = "0.10"

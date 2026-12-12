@@ -1,5 +1,7 @@
 mod api;
+mod auth;
 mod config;
+mod db;
 mod sfu;
 mod state;
 mod ws;
@@ -32,9 +34,26 @@ async fn main() -> anyhow::Result<()> {
         (Some(own), None) => tracing::info!("SFU: own SFU at {} (no fallback)", own.base_url),
         (None, _) => tracing::info!("SFU: Cloudflare only"),
     }
-    let state = state::AppState::new(sfu::SfuClient::new(&cfg));
+    let pool = db::connect(&cfg.db).await?;
+    tracing::info!("database connected");
+    let auth = auth::Auth::new(pool, cfg.trust_proxy)?;
+    let state = state::AppState::new(sfu::SfuClient::new(&cfg), auth);
+
+    // Drop expired logins and old login attempts once an hour.
+    let cleanup = state.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            every.tick().await;
+            cleanup.auth.cleanup().await;
+        }
+    });
 
     let api = Router::new()
+        .route("/auth/register", post(auth::register))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/logout", post(auth::logout))
+        .route("/auth/me", get(auth::me))
         .route("/config", get(api::config))
         .route("/sessions/new", post(api::new_session))
         .route("/sessions/{id}", get(api::get_session))
@@ -50,7 +69,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .nest("/api", api)
         .fallback_service(static_files)
-        // Permissive CORS so the future desktop app (different origin) can call the API.
+        // Permissive CORS never includes cookies, so other sites can't act as a logged-in user.
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state);
@@ -58,6 +77,10 @@ async fn main() -> anyhow::Result<()> {
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], cfg.port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("listening on http://localhost:{}", cfg.port);
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }

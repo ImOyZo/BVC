@@ -7,8 +7,32 @@
   <link rel="stylesheet" href="/css/style.css" />
 </head>
 <body>
+  <!-- ============ Log in / register ============ -->
+  <main id="auth" class="screen hidden">
+    <form id="auth-form" class="join-form auth-card">
+      <h1>BVC</h1>
+      <p id="auth-intro" class="muted"></p>
+      <label>Username
+        <input id="auth-username" name="username" minlength="3" maxlength="32" required
+               pattern="[A-Za-z0-9._\-]+" title="Letters, digits, dot, - and _ only"
+               autocomplete="username" autocapitalize="none" spellcheck="false" />
+      </label>
+      <label id="auth-display-row">Display name (optional)
+        <input id="auth-display" name="displayName" maxlength="32" autocomplete="nickname"
+               placeholder="Shown to others in calls" />
+      </label>
+      <label>Password
+        <input id="auth-password" name="password" type="password" maxlength="128" required />
+      </label>
+      <button id="auth-submit" class="primary" type="submit"></button>
+      <p id="auth-error" class="error" role="alert"></p>
+      <p class="muted"><span id="auth-switch-text"></span>
+        <button id="auth-switch" class="link" type="button"></button></p>
+    </form>
+  </main>
+
   <!-- ============ Lobby ============ -->
-  <main id="lobby" class="screen">
+  <main id="lobby" class="screen hidden">
     <div class="lobby-card">
       <div class="preview">
         <video id="preview-video" autoplay playsinline muted></video>
@@ -20,10 +44,9 @@
       </div>
       <form id="join-form" class="join-form" autocomplete="off">
         <h1>BVC</h1>
-        <p class="muted">Voice, video & screen sharing. Pick a name and a room.</p>
-        <label>Your name
-          <input id="username" maxlength="32" required placeholder="e.g. Alex" />
-        </label>
+        <p class="muted">Voice, video & screen sharing. Pick a room.</p>
+        <p class="muted">Logged in as <strong id="me-name"></strong>
+          <button id="logout" class="link" type="button">Log out</button></p>
         <label>Room
           <input id="room" maxlength="64" required pattern="[A-Za-z0-9_\-]+"
                  title="Letters, digits, - and _ only" placeholder="e.g. team-standup" />

@@ -12,8 +12,9 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::auth::AuthUser;
 use crate::sfu::{Backend, SfuResponse};
-use crate::state::Shared;
+use crate::state::{SfuSession, Shared};
 
 fn error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "errorDescription": msg.into() }))).into_response()
@@ -33,14 +34,21 @@ fn relay(res: anyhow::Result<SfuResponse>) -> Response {
     }
 }
 
-fn session_backend(state: &Shared, id: &str) -> Result<Backend, Response> {
+fn unknown_session() -> Response {
+    error(StatusCode::NOT_FOUND, "unknown session")
+}
+
+/// The SFU holding `id`, if this user created that session.
+fn own_session(state: &Shared, user: &AuthUser, id: &str) -> Result<Backend, Response> {
     state
-        .session_backend(id)
-        .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown session"))
+        .session(id)
+        .filter(|s| s.user_id == user.id)
+        .map(|s| s.backend)
+        .ok_or_else(unknown_session)
 }
 
 /// GET /api/config
-pub async fn config(State(state): State<Shared>) -> Json<Value> {
+pub async fn config(_user: AuthUser, State(state): State<Shared>) -> Json<Value> {
     Json(json!({ "iceServers": state.sfu.ice_servers().await }))
 }
 
@@ -52,7 +60,11 @@ pub struct NewSessionQuery {
 /// POST /api/sessions/new?room={room}
 ///
 /// Uses the SFU the room is already on; otherwise your own SFU, falling back to Cloudflare.
-pub async fn new_session(State(state): State<Shared>, Query(q): Query<NewSessionQuery>) -> Response {
+pub async fn new_session(
+    user: AuthUser,
+    State(state): State<Shared>,
+    Query(q): Query<NewSessionQuery>,
+) -> Response {
     let room = q.room.filter(|r| crate::ws::valid_room(r));
     let pinned = room.as_ref().and_then(|r| {
         let rooms = state.rooms.lock().unwrap();
@@ -70,7 +82,10 @@ pub async fn new_session(State(state): State<Shared>, Query(q): Query<NewSession
         return relay(Ok(res));
     };
 
-    state.sessions.lock().unwrap().insert(id.to_string(), backend);
+    state.sessions.lock().unwrap().insert(
+        id.to_string(),
+        SfuSession { backend, user_id: user.id },
+    );
     if let Some(r) = &room {
         if let Some(room) = state.rooms.lock().unwrap().get_mut(r) {
             if room.backend != Some(backend) {
@@ -87,11 +102,12 @@ pub async fn new_session(State(state): State<Shared>, Query(q): Query<NewSession
 
 /// POST /api/sessions/{id}/tracks/new — push local tracks or pull remote ones.
 pub async fn new_tracks(
+    user: AuthUser,
     State(state): State<Shared>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let backend = match session_backend(&state, &id) {
+    let backend = match own_session(&state, &user, &id) {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -100,15 +116,15 @@ pub async fn new_tracks(
         for t in tracks {
             if t.get("location").and_then(Value::as_str) == Some("remote") {
                 let sid = t.get("sessionId").and_then(Value::as_str).unwrap_or("");
-                match session_backend(&state, sid) {
-                    Ok(b) if b == backend => {}
-                    Ok(_) => {
+                match state.session(sid) {
+                    Some(s) if s.backend == backend => {}
+                    Some(_) => {
                         return error(
                             StatusCode::CONFLICT,
                             "that track is on a different SFU; rejoin the room",
                         )
                     }
-                    Err(r) => return r,
+                    None => return unknown_session(),
                 }
             }
         }
@@ -123,11 +139,12 @@ pub async fn new_tracks(
 
 /// PUT /api/sessions/{id}/renegotiate
 pub async fn renegotiate(
+    user: AuthUser,
     State(state): State<Shared>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let backend = match session_backend(&state, &id) {
+    let backend = match own_session(&state, &user, &id) {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -141,11 +158,12 @@ pub async fn renegotiate(
 
 /// PUT /api/sessions/{id}/tracks/close
 pub async fn close_tracks(
+    user: AuthUser,
     State(state): State<Shared>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let backend = match session_backend(&state, &id) {
+    let backend = match own_session(&state, &user, &id) {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -158,8 +176,12 @@ pub async fn close_tracks(
 }
 
 /// GET /api/sessions/{id}
-pub async fn get_session(State(state): State<Shared>, Path(id): Path<String>) -> Response {
-    let backend = match session_backend(&state, &id) {
+pub async fn get_session(
+    user: AuthUser,
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+) -> Response {
+    let backend = match own_session(&state, &user, &id) {
         Ok(b) => b,
         Err(r) => return r,
     };

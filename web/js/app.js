@@ -235,20 +235,15 @@ function sendState() {
   send({ type: "state", micOn: prefs.micOn && !!local.audio, camOn: prefs.camOn && !!local.video });
 }
 
-async function joinCall(username, room) {
-  myName = username;
+async function joinCall(room) {
+  myName = me.displayName;
   roomName = room;
-  localStorage.username = username;
   history.replaceState(null, "", `/room/${encodeURIComponent(room)}`);
 
-  const cfg = await fetch(`${API_BASE}/api/config`).then((r) => {
-    if (!r.ok) throw new Error(`Server error ${r.status}`);
-    return r.json();
-  });
+  const cfg = await api("GET", "/config");
 
   const wsUrl = new URL(`${API_BASE || location.origin}/api/rooms/${encodeURIComponent(room)}/ws`);
   wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
-  wsUrl.searchParams.set("username", username);
   ws = new WebSocket(wsUrl);
 
   await new Promise((resolve, reject) => {
@@ -272,7 +267,7 @@ async function joinCall(username, room) {
   $("room-name").textContent = room;
   speaking.start();
   sounds.join();
-  selfTile = createTile(username, { self: true });
+  selfTile = createTile(myName, { self: true });
   renderMediaButtons();
   if (local.audio) speaking.watch("self", local.audio, selfTile.el);
 }
@@ -569,19 +564,109 @@ function leave() {
   setTimeout(() => location.assign("/"), 450);
 }
 
+// ---------------------------------------------------------------- account
+let me = null; // { username, displayName }
+let registering = false;
+
+async function api(method, path, body) {
+  const res = await fetch(`${API_BASE}/api${path}`, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.errorDescription || `Server error ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+function showAuth(message = "") {
+  me = null;
+  // Turn the camera and mic off while nobody is logged in.
+  local.audio?.stop();
+  local.video?.stop();
+  local.audio = local.video = null;
+  $("lobby").classList.add("hidden");
+  $("auth").classList.remove("hidden");
+  setRegistering(false);
+  $("auth-error").textContent = message;
+  $("auth-username").focus();
+}
+
+function showLobby(user) {
+  me = user;
+  $("me-name").textContent = user.displayName;
+  $("auth").classList.add("hidden");
+  $("lobby").classList.remove("hidden");
+  $("join-btn").focus();
+  initMedia();
+}
+
+function setRegistering(on) {
+  registering = on;
+  $("auth-intro").textContent = on ? "Create an account to join calls." : "Log in to join calls.";
+  $("auth-display-row").classList.toggle("hidden", !on);
+  $("auth-submit").textContent = on ? "Create account" : "Log in";
+  $("auth-switch-text").textContent = on ? "Already have an account?" : "New here?";
+  $("auth-switch").textContent = on ? "Log in" : "Create an account";
+  $("auth-password").autocomplete = on ? "new-password" : "current-password";
+  $("auth-password").placeholder = on ? "At least 8 characters" : "";
+  $("auth-password").minLength = on ? 8 : 0;
+  $("auth-error").textContent = "";
+}
+
+function initAuth() {
+  $("auth-switch").onclick = () => setRegistering(!registering);
+  $("auth-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const body = { username: $("auth-username").value.trim(), password: $("auth-password").value };
+    if (registering) body.displayName = $("auth-display").value.trim();
+    $("auth-submit").disabled = true;
+    $("auth-error").textContent = "";
+    try {
+      const { user } = await api("POST", registering ? "/auth/register" : "/auth/login", body);
+      $("auth-password").value = "";
+      showLobby(user);
+    } catch (err) {
+      $("auth-error").textContent = err.message;
+    } finally {
+      $("auth-submit").disabled = false;
+    }
+  };
+  $("logout").onclick = async () => {
+    try {
+      await api("POST", "/auth/logout");
+      showAuth();
+    } catch (err) {
+      $("lobby-error").textContent = err.message;
+    }
+  };
+}
+
+async function start() {
+  initLobby();
+  initAuth();
+  try {
+    showLobby((await api("GET", "/auth/me")).user);
+  } catch (err) {
+    showAuth(err.status === 401 ? "" : err.message);
+  }
+}
+
 // ---------------------------------------------------------------- wiring
 function initLobby() {
   $("btn-screen").innerHTML = ICON.screen;
   $("btn-chat").insertAdjacentHTML("afterbegin", ICON.chat);
   $("btn-leave").innerHTML = ICON.leave;
 
-  $("username").value = localStorage.username || "";
   const m = location.pathname.match(/^\/room\/([^/]+)/);
   $("room").value = m
     ? decodeURIComponent(m[1])
     : new URLSearchParams(location.search).get("room") ||
       `room-${Math.random().toString(36).slice(2, 8)}`;
-  ($("username").value ? $("join-btn") : $("username")).focus();
 
   $("preview-mic").onclick = $("btn-mic").onclick = toggleMic;
   $("preview-cam").onclick = $("btn-cam").onclick = toggleCam;
@@ -604,19 +689,19 @@ function initLobby() {
 
   $("join-form").onsubmit = async (e) => {
     e.preventDefault();
-    const username = $("username").value.trim();
     const room = $("room").value.trim();
-    if (!username || !room) return;
+    if (!room) return;
     $("join-btn").disabled = true;
     $("lobby-error").textContent = "";
     sounds.unlock(); // inside the click, so the browser allows audio
 
     try {
-      await joinCall(username, room);
+      await joinCall(room);
     } catch (err) {
       console.error(err);
-      $("lobby-error").textContent = err.message;
       $("join-btn").disabled = false;
+      if (err.status === 401) showAuth("Your login has expired. Please log in again.");
+      else $("lobby-error").textContent = err.message;
     }
   };
 
@@ -643,5 +728,4 @@ async function initMedia() {
   renderMediaButtons();
 }
 
-initLobby();
-initMedia();
+start();
