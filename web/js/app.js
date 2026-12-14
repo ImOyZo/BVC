@@ -1,4 +1,4 @@
-import { SfuClient } from "./sfu.js";
+import { SfuClient, setDegradation } from "./sfu.js";
 
 // The desktop app can set this before loading to point at a hosted backend.
 const API_BASE = window.CALLAPP_API_BASE ?? "";
@@ -16,6 +16,7 @@ const ICON = {
   cam: svg(CAM),
   camOff: svg(CAM + SLASH),
   screen: svg('<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>'),
+  arrow: svg('<path d="M6 15l6-6 6 6"/>'),
   chat: svg('<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'),
   leave: svg('<path d="M10.7 13.3a16 16 0 0 0 3.4 2.6l1.3-1.3a2 2 0 0 1 2.1-.4 12.8 12.8 0 0 0 2.8.7 2 2 0 0 1 1.7 2v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.4 19.4 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7 12.8 12.8 0 0 0 .7 2.8 2 2 0 0 1-.5 2.1L8.1 9.9"/><line x1="22" y1="2" x2="2" y2="22"/>'),
 };
@@ -38,10 +39,19 @@ function colorFor(name) {
 const AUDIO_CONSTRAINTS = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
 const VIDEO_CONSTRAINTS = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
 
-async function acquire(kind) {
+// Chosen devices are remembered in localStorage (micId / camId).
+const DEVICES = {
+  audio: { saved: "micId", list: "audioinput", menu: "mic-menu", name: "Microphone" },
+  video: { saved: "camId", list: "videoinput", menu: "cam-menu", name: "Camera" },
+};
+
+/** Open the mic or camera. Without `exactId`, the saved device if present, else the default. */
+async function acquire(kind, exactId) {
+  const saved = localStorage[DEVICES[kind].saved];
+  const deviceId = exactId ? { exact: exactId } : saved ? { ideal: saved } : undefined;
   try {
     const s = await navigator.mediaDevices.getUserMedia({
-      [kind]: kind === "audio" ? AUDIO_CONSTRAINTS : VIDEO_CONSTRAINTS,
+      [kind]: { ...(kind === "audio" ? AUDIO_CONSTRAINTS : VIDEO_CONSTRAINTS), ...(deviceId && { deviceId }) },
     });
     return s.getTracks()[0];
   } catch (e) {
@@ -112,6 +122,76 @@ async function toggleCam() {
   }
   renderMediaButtons();
   sendState();
+}
+
+// ---------------------------------------------------------------- device menus
+let switching = false;
+
+async function renderDevices(kind) {
+  const { saved, list, menu, name } = DEVICES[kind];
+  const all = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+  // Ids are blank until the browser has permission. "communications" is a Windows duplicate.
+  const devices = all.filter((d) => d.kind === list && d.deviceId && d.deviceId !== "communications");
+  const current = local[kind]?.getSettings().deviceId ?? localStorage[saved];
+  const items = devices.map((d, i) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "device";
+    b.setAttribute("role", "menuitemradio");
+    b.setAttribute("aria-checked", d.deviceId === current);
+    b.textContent = d.label || `${name} ${i + 1}`;
+    b.disabled = switching;
+    b.onclick = () => chooseDevice(kind, d.deviceId);
+    return b;
+  });
+  if (!items.length) {
+    const p = document.createElement("p");
+    p.textContent = `No ${name.toLowerCase()} found, or permission was denied`;
+    items.push(p);
+  }
+  $(menu).replaceChildren(...items);
+}
+
+/** Use another mic or camera. If it's off, the choice applies when it is turned on. */
+async function chooseDevice(kind, id) {
+  if (switching) return;
+  const { saved, menu, name } = DEVICES[kind];
+  toggleMenu(menu, false);
+  const old = local[kind];
+  if (!old) {
+    localStorage[saved] = id;
+    return;
+  }
+  if (old.getSettings().deviceId === id) return;
+
+  switching = true;
+  try {
+    try { await sfuReady; } catch { /* no media connection; still switch locally */ }
+    // Close the old device first: phones and some browsers can't open two at once.
+    old.stop();
+    let track = await acquire(kind, id);
+    if (track) {
+      localStorage[saved] = id;
+    } else {
+      toast(`Could not use that ${name.toLowerCase()}`, true);
+      track = await acquire(kind); // back to the previous one
+    }
+    if (kind === "video" && !prefs.camOn) { // turned off while switching
+      track?.stop();
+      track = null;
+    }
+    local[kind] = track;
+    if (!track) prefs[kind === "audio" ? "micOn" : "camOn"] = false;
+    if (kind === "audio") {
+      if (track) track.enabled = prefs.micOn;
+      if (track && selfTile) speaking.watch("self", track, selfTile.el);
+    }
+    await (kind === "audio" ? audioTx : videoTx)?.sender.replaceTrack(track);
+  } finally {
+    switching = false;
+    renderMediaButtons();
+    sendState();
+  }
 }
 
 // ---------------------------------------------------------------- speaking indicator
@@ -463,23 +543,88 @@ function detach(peer, kind) {
 }
 
 // ---------------------------------------------------------------- screen share
-async function toggleScreen() {
+// `hint` tells the encoder what it is looking at. `keep` is its degradationPreference for
+// slow connections: "balanced" stays near 60 fps by shrinking the picture (games), and
+// "maintain-resolution" gives up frame rate instead (text).
+const SCREEN_MODES = {
+  game: { width: 1920, height: 1080, fps: 60, maxBitrate: 8_000_000, hint: "motion", keep: "balanced" },
+  light: { width: 1280, height: 720, fps: 60, maxBitrate: 4_000_000, hint: "motion", keep: "balanced" },
+  text: { width: 2560, height: 1440, fps: 30, maxBitrate: 5_000_000, hint: "detail", keep: "maintain-resolution" },
+};
+
+/**
+ * Chrome shrinks a "balanced" picture in the first seconds, before it knows how fast the
+ * connection is, and then often leaves it small. When there is bandwidth for the full
+ * bitrate, switching the preference away and back makes it try full size again. Each try
+ * waits twice as long as the last (up to a minute), so a picture that really doesn't fit won't keep jumping.
+ */
+function keepFullSize({ mid, transceiver: { sender } }, track, mode) {
+  let wait = 8000;
+  let next = Date.now() + wait;
+  const timer = setInterval(async () => {
+    if (track.readyState === "ended") return clearInterval(timer);
+    if (Date.now() < next) return;
+    let out, pair;
+    for (const s of (await sfu.pc.getStats()).values()) {
+      if (s.type === "outbound-rtp" && s.mid === mid) out = s;
+      if (s.type === "candidate-pair" && s.nominated) pair = s;
+    }
+    const shrunk = out?.qualityLimitationReason === "bandwidth" && out.frameHeight < track.getSettings().height * 0.95;
+    if (!shrunk || !(pair?.availableOutgoingBitrate >= mode.maxBitrate) || track.readyState === "ended") return;
+    wait = Math.min(wait * 2, 60000);
+    next = Date.now() + wait;
+    await setDegradation(sender, "maintain-resolution");
+    await setDegradation(sender, mode.keep);
+  }, 2000);
+}
+
+const MENUS = { "mic-menu": "btn-mic-menu", "cam-menu": "btn-cam-menu", "screen-menu": "btn-screen" };
+
+/** Open or close a menu above the call controls. Only one is open at a time. */
+function toggleMenu(id, show = $(id).classList.contains("hidden")) {
+  for (const [menu, button] of Object.entries(MENUS)) {
+    const open = show && menu === id;
+    $(menu).classList.toggle("hidden", !open);
+    $(button).setAttribute("aria-expanded", open);
+  }
+}
+const closeMenus = () => toggleMenu("screen-menu", false);
+
+function onScreenButton() {
   if (screenShare) return stopScreen();
   if (!navigator.mediaDevices.getDisplayMedia) {
     toast("Screen sharing is not supported in this browser", true);
     return;
   }
+  toggleMenu("screen-menu");
+}
+
+async function startScreen(mode) {
+  if (screenShare) return;
   try { await sfuReady; } catch { return; }
   let stream;
   try {
-    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: true });
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        width: { max: mode.width },
+        height: { max: mode.height },
+        frameRate: { ideal: mode.fps, max: mode.fps },
+      },
+      audio: true,
+    });
   } catch {
     return; // user cancelled
   }
   const n = ++screenCounter;
   const v = stream.getVideoTracks()[0];
   const a = stream.getAudioTracks()[0];
-  const items = [{ track: v, kind: "video", trackName: `${selfId}-screen-${n}`, k: "screen" }];
+  v.contentHint = mode.hint;
+  const items = [{
+    track: v, kind: "video", trackName: `${selfId}-screen-${n}`, k: "screen",
+    encoding: { maxBitrate: mode.maxBitrate, maxFramerate: mode.fps },
+    codec: "video/H264", // most graphics cards encode it, which leaves the CPU to the game
+    degradationPreference: mode.keep,
+  }];
   if (a) items.push({ track: a, kind: "audio", trackName: `${selfId}-screenaudio-${n}`, k: "screen-audio" });
 
   const tile = createTile(myName, { self: true, screen: true });
@@ -491,6 +636,7 @@ async function toggleScreen() {
   try {
     const pushed = await sfu.pushTracks(items);
     screenShare.mids = pushed.map((p) => p.mid);
+    if (mode.keep === "balanced") keepFullSize(pushed[0], v, mode);
     send({
       type: "publish",
       sessionId: sfu.sessionId,
@@ -670,7 +816,28 @@ function initLobby() {
 
   $("preview-mic").onclick = $("btn-mic").onclick = toggleMic;
   $("preview-cam").onclick = $("btn-cam").onclick = toggleCam;
-  $("btn-screen").onclick = toggleScreen;
+  $("btn-screen").onclick = onScreenButton;
+  for (const b of $("screen-menu").querySelectorAll("button")) {
+    b.onclick = () => {
+      closeMenus();
+      startScreen(SCREEN_MODES[b.dataset.mode]);
+    };
+  }
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".ctl-group")) closeMenus();
+  });
+  for (const [kind, { menu }] of Object.entries(DEVICES)) {
+    const arrow = $(MENUS[menu]);
+    arrow.innerHTML = ICON.arrow;
+    arrow.onclick = async () => {
+      if ($(menu).classList.contains("hidden")) await renderDevices(kind);
+      toggleMenu(menu);
+    };
+    // Keep an open list up to date when something is plugged in or out.
+    navigator.mediaDevices?.addEventListener("devicechange", () => {
+      if (!$(menu).classList.contains("hidden")) renderDevices(kind);
+    });
+  }
   $("btn-chat").onclick = () => toggleChat();
   $("chat-close").onclick = () => toggleChat(false);
   $("btn-leave").onclick = leave;
@@ -707,6 +874,7 @@ function initLobby() {
 
   document.addEventListener("keydown", (e) => {
     if ($("call").classList.contains("hidden")) return;
+    if (e.key === "Escape") closeMenus();
     if (e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "m" || e.key === "M") toggleMic();
     if (e.key === "v" || e.key === "V") toggleCam();

@@ -2,6 +2,30 @@
 // backend (/api/sessions/...). One RTCPeerConnection per user carries every track we send
 // and receive.
 
+/**
+ * Offer only `mimeType` (plus retransmission) for this track. Just listing it first isn't
+ * enough: the SFU answers in its own order, and browsers send the answer's first codec.
+ */
+function useCodec(transceiver, mimeType) {
+  const codecs = RTCRtpReceiver.getCapabilities?.("video")?.codecs ?? [];
+  const is = (c, type) => c.mimeType.toLowerCase() === type.toLowerCase();
+  if (!transceiver.setCodecPreferences || !codecs.some((c) => is(c, mimeType))) return;
+  try {
+    transceiver.setCodecPreferences(codecs.filter((c) => is(c, mimeType) || is(c, "video/rtx")));
+  } catch (e) {
+    console.warn("codec not applied, using the default", e);
+  }
+}
+
+/** What to give up first when the connection or the computer can't keep up. */
+export async function setDegradation(sender, degradationPreference) {
+  try {
+    await sender.setParameters({ ...sender.getParameters(), degradationPreference });
+  } catch (e) {
+    console.warn("degradationPreference not applied", e);
+  }
+}
+
 export class SfuClient {
   /**
    * @param {object} opts
@@ -68,13 +92,20 @@ export class SfuClient {
    * Send local tracks to the SFU.
    * @param {{track: MediaStreamTrack|null, kind: "audio"|"video", trackName: string}[]} items
    *   `track` may be null to reserve a sender (filled later with replaceTrack).
+   *   Optional per item: `encoding` (e.g. { maxBitrate, maxFramerate }), `codec` (the
+   *   video codec to use, e.g. "video/H264") and `degradationPreference`.
    * @returns {Promise<{trackName: string, mid: string, transceiver: RTCRtpTransceiver}[]>}
    */
   pushTracks(items) {
     return this._serial(async () => {
-      const transceivers = items.map((it) =>
-        this.pc.addTransceiver(it.track ?? it.kind, { direction: "sendonly" })
-      );
+      const transceivers = items.map((it) => {
+        const t = this.pc.addTransceiver(it.track ?? it.kind, {
+          direction: "sendonly",
+          ...(it.encoding && { sendEncodings: [it.encoding] }),
+        });
+        if (it.codec) useCodec(t, it.codec);
+        return t;
+      });
       await this.pc.setLocalDescription(await this.pc.createOffer());
       const res = await this._offerOrRollback(() =>
         this._api("POST", `/sessions/${this.sessionId}/tracks/new`, {
@@ -87,6 +118,11 @@ export class SfuClient {
         })
       );
       await this._applyRemote(res);
+      for (const [i, t] of transceivers.entries()) {
+        if (items[i].degradationPreference) {
+          await setDegradation(t.sender, items[i].degradationPreference);
+        }
+      }
       return transceivers.map((t, i) => ({
         trackName: items[i].trackName,
         mid: t.mid,

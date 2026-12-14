@@ -29,7 +29,10 @@ Rust server only holds the secret SFU tokens and tells everyone in a room who is
 - Accounts: register, log in, log out (username + password, stored in MySQL/MariaDB)
 - Join with a room name (`/room/<name>` links are shareable)
 - Camera/mic preview in the lobby, mute (`M`) and camera (`V`) toggles
+- Switch microphone or camera during a call (arrow beside each button); the choice is remembered
 - Screen sharing (with tab/system audio where the browser allows it), shown in a spotlight area
+  - Modes: game/video (1080p 60 fps, up to 8 Mbps), lighter (720p 60 fps, 4 Mbps), text (1440p 30 fps, 5 Mbps).
+    Sent as H.264 so the graphics card can encode it. The SFU sends that bitrate to **each** viewer.
 - Speaking indicator, text chat with unread badge, join/leave notices
 
 ## Setup
@@ -129,5 +132,5 @@ own origin, so it will need a token-based login added first.
 
 - Private rooms (any logged-in user who knows a room name can join)
 - Changing or resetting a password
-- Device picker (mic/camera/speaker selection), simulcast/bandwidth adaptation
+- Speaker selection, simulcast
 - Reconnect after a dropped connection (currently returns you to the lobby)

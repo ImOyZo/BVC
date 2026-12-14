@@ -137,6 +137,35 @@ button.link { background: none; border: 0; padding: 0; color: #8ea1ff; text-deco
   display: flex; justify-content: center; gap: 14px; padding: 14px; border-top: 1px solid var(--border);
 }
 
+.ctl-group { position: relative; display: flex; gap: 2px; }
+.ctl-menu {
+  position: absolute; bottom: calc(100% + 10px); left: 50%; transform: translateX(-50%); z-index: 4;
+  width: 280px; padding: 6px; background: var(--panel-2); border: 1px solid var(--border);
+  border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,.4);
+}
+.ctl-menu button {
+  display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 9px 11px; text-align: left;
+  background: none; border: 0; border-radius: 8px;
+}
+.ctl-menu button:hover, .ctl-menu button:focus-visible { background: #2e3340; }
+.ctl-menu span { font-size: 13px; color: var(--muted); }
+.ctl-menu p { margin: 0; padding: 9px 11px; font-size: 13px; color: var(--muted); }
+.ctl-menu .device { display: block; position: relative; padding-left: 32px; overflow-wrap: anywhere; }
+.ctl-menu .device[aria-checked="true"]::before { content: "✓"; position: absolute; left: 11px; color: var(--ok); }
+.ctl-menu .device:disabled { opacity: .6; cursor: wait; }
+.split .ctl { border-radius: 26px 0 0 26px; }
+.split .ctl.arrow { width: 26px; border-radius: 0 26px 26px 0; }
+.split .ctl.arrow svg { width: 14px; height: 14px; transition: transform .15s; }
+.split .ctl.arrow[aria-expanded="true"] svg { transform: rotate(180deg); }
+@media (max-width: 760px) {
+  .ctl-group { position: static; }
+  .ctl-menu { position: fixed; left: 12px; right: 12px; bottom: 92px; width: auto; transform: none; }
+}
+@media (max-width: 480px) {
+  .controls { gap: 7px; padding: 14px 6px; }
+  .split .ctl.arrow { width: 22px; }
+}
+
 /* ---------- Chat ---------- */
 .chat {
   width: 320px; border-left: 1px solid var(--border); display: flex; flex-direction: column;
