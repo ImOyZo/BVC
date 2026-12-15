@@ -168,13 +168,12 @@ server → client `welcome`, `peer-joined`, `peer-replaced`, `peer-updated`, `pe
 An SFU session can only be changed by the account that created it. Who is in a call lives in memory;
 after a server restart everyone rejoins by themselves.
 
-## Desktop app (later)
-
-A desktop client (e.g. Tauri, reusing `web/`) can set
-`window.CALLAPP_API_BASE = "https://your-server"`, but the login cookie only works on the server's
-own origin, so it will need a token-based login added first.
-
 ## TODO:
 
-- Changing a password while logged in, verifying email addresses
+- Changing a password while logged in
+- Automatically set first registered user as an admin
 - Speaker selection, simulcast
+- Making admin user can access admin panel without disconnecting/opening new tab
+- Test higher bit-rate limit
+- Desktop (Windows, Mac, Linux) and Mobile client
+- Better UI
