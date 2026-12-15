@@ -21,9 +21,35 @@ pub struct DbConfig {
     pub ca_cert: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SmtpSecurity {
+    /// Encrypted from the start (usually port 465).
+    Tls,
+    /// Starts plain and must switch to encryption (usually port 587, 2525 or 25).
+    StartTls,
+    /// Never encrypted. Only for a mail server on the same machine or a test inbox.
+    None,
+}
+
+/// Mail server for password reset emails. No Debug, like [`DbConfig`].
+#[derive(Clone)]
+pub struct SmtpConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub security: SmtpSecurity,
+    /// e.g. `BVC <no-reply@example.com>`
+    pub from: String,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub db: DbConfig,
+    /// None turns password reset emails off.
+    pub smtp: Option<SmtpConfig>,
+    /// Address people open BVC at, without a trailing slash. Used in emailed links.
+    pub public_url: Option<String>,
     /// Take client addresses from X-Forwarded-For (only when behind your own proxy).
     pub trust_proxy: bool,
     /// Your own SFU (BSFU). Tried first.
@@ -57,6 +83,36 @@ fn creds(base: Option<String>, id_var: &str, token_var: &str) -> Result<Option<S
         (_, None, None) => Ok(None),
         _ => bail!("set both {id_var} and {token_var} (or neither)"),
     }
+}
+
+fn smtp_from_env() -> Result<Option<SmtpConfig>> {
+    let Some(host) = opt_env("SMTP_HOST") else {
+        return Ok(None);
+    };
+    let port = opt_env("SMTP_PORT")
+        .map(|p| p.parse())
+        .transpose()
+        .context("SMTP_PORT must be a number")?
+        .unwrap_or(587);
+    let security = match opt_env("SMTP_SECURITY").map(|s| s.to_lowercase()).as_deref() {
+        None | Some("auto") if port == 465 => SmtpSecurity::Tls,
+        None | Some("auto" | "starttls") => SmtpSecurity::StartTls,
+        Some("tls" | "ssl") => SmtpSecurity::Tls,
+        Some("none") => SmtpSecurity::None,
+        Some(other) => bail!("SMTP_SECURITY is '{other}'; use auto, starttls, tls or none"),
+    };
+    let (username, password) = (opt_env("SMTP_USERNAME"), opt_env("SMTP_PASSWORD"));
+    if username.is_some() != password.is_some() {
+        bail!("set both SMTP_USERNAME and SMTP_PASSWORD (or neither)");
+    }
+    Ok(Some(SmtpConfig {
+        host,
+        port,
+        username,
+        password,
+        security,
+        from: opt_env("SMTP_FROM").context("SMTP_HOST is set, so SMTP_FROM is required")?,
+    }))
 }
 
 impl Config {
@@ -101,8 +157,22 @@ impl Config {
             ca_cert: opt_env("CA_CERT"),
         };
 
+        let smtp = smtp_from_env()?;
+        let public_url = opt_env("PUBLIC_URL").map(|u| u.trim_end_matches('/').to_string());
+        match &public_url {
+            Some(u) if !u.starts_with("https://") && !u.starts_with("http://") => {
+                bail!("PUBLIC_URL must start with https:// or http://")
+            }
+            None if smtp.is_some() => {
+                bail!("SMTP_HOST is set, so PUBLIC_URL is required (it goes in the reset links)")
+            }
+            _ => {}
+        }
+
         Ok(Self {
             db,
+            smtp,
+            public_url,
             trust_proxy: matches!(opt_env("TRUST_PROXY").as_deref(), Some("1" | "true")),
             own_sfu,
             cf_sfu,

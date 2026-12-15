@@ -13,8 +13,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::AuthUser;
-use crate::sfu::{Backend, SfuResponse};
-use crate::state::{SfuSession, Shared};
+use crate::sfu::SfuResponse;
+use crate::state::{RoomId, SfuSession, Shared};
 
 fn error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "errorDescription": msg.into() }))).into_response()
@@ -38,12 +38,11 @@ fn unknown_session() -> Response {
     error(StatusCode::NOT_FOUND, "unknown session")
 }
 
-/// The SFU holding `id`, if this user created that session.
-fn own_session(state: &Shared, user: &AuthUser, id: &str) -> Result<Backend, Response> {
+/// Session `id`, if this user created it.
+fn own_session(state: &Shared, user: &AuthUser, id: &str) -> Result<SfuSession, Response> {
     state
         .session(id)
         .filter(|s| s.user_id == user.id)
-        .map(|s| s.backend)
         .ok_or_else(unknown_session)
 }
 
@@ -54,22 +53,23 @@ pub async fn config(_user: AuthUser, State(state): State<Shared>) -> Json<Value>
 
 #[derive(Deserialize)]
 pub struct NewSessionQuery {
-    room: Option<String>,
+    room: RoomId,
 }
 
-/// POST /api/sessions/new?room={room}
+/// POST /api/sessions/new?room={id}
 ///
-/// Uses the SFU the room is already on; otherwise your own SFU, falling back to Cloudflare.
+/// Only for people who are in the room. Uses the SFU the room is already on; otherwise
+/// your own SFU, falling back to Cloudflare.
 pub async fn new_session(
     user: AuthUser,
     State(state): State<Shared>,
     Query(q): Query<NewSessionQuery>,
 ) -> Response {
-    let room = q.room.filter(|r| crate::ws::valid_room(r));
-    let pinned = room.as_ref().and_then(|r| {
-        let rooms = state.rooms.lock().unwrap();
-        rooms.get(r).and_then(|room| room.backend)
-    });
+    let not_in_room = || error(StatusCode::FORBIDDEN, "join the room first");
+    let pinned = match state.rooms.lock().unwrap().get(&q.room) {
+        Some(room) if room.has_user(user.id) => room.backend,
+        _ => return not_in_room(),
+    };
 
     let (backend, res) = match state.sfu.create_session(pinned).await {
         Ok(v) => v,
@@ -82,21 +82,24 @@ pub async fn new_session(
         return relay(Ok(res));
     };
 
-    state.sessions.lock().unwrap().insert(
-        id.to_string(),
-        SfuSession { backend, user_id: user.id },
-    );
-    if let Some(r) = &room {
-        if let Some(room) = state.rooms.lock().unwrap().get_mut(r) {
-            if room.backend != Some(backend) {
-                if let Some(old) = room.backend {
-                    tracing::warn!(room = %r, "room moved from {old:?} SFU to {backend:?} SFU");
-                }
-                room.backend = Some(backend);
+    {
+        let mut rooms = state.rooms.lock().unwrap();
+        // They may have left or been removed while the SFU was answering.
+        let Some(room) = rooms.get_mut(&q.room).filter(|r| r.has_user(user.id)) else {
+            return not_in_room();
+        };
+        if room.backend != Some(backend) {
+            if let Some(old) = room.backend {
+                tracing::warn!(room = q.room, "room moved from {old:?} SFU to {backend:?} SFU");
             }
+            room.backend = Some(backend);
         }
+        state.sessions.lock().unwrap().insert(
+            id.to_string(),
+            SfuSession { backend, user_id: user.id, room: q.room },
+        );
     }
-    tracing::info!(room = room.as_deref().unwrap_or("-"), session = %id, "session on {backend:?} SFU");
+    tracing::info!(room = q.room, session = %id, "session on {backend:?} SFU");
     relay(Ok(res))
 }
 
@@ -107,24 +110,24 @@ pub async fn new_tracks(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let backend = match own_session(&state, &user, &id) {
-        Ok(b) => b,
+    let SfuSession { backend, room, .. } = match own_session(&state, &user, &id) {
+        Ok(s) => s,
         Err(r) => return r,
     };
-    // Remote tracks may only be pulled from sessions this server created on the same SFU.
+    // Remote tracks may only be pulled from sessions in the same room, on the same SFU.
     if let Some(tracks) = body.get("tracks").and_then(Value::as_array) {
         for t in tracks {
             if t.get("location").and_then(Value::as_str) == Some("remote") {
                 let sid = t.get("sessionId").and_then(Value::as_str).unwrap_or("");
                 match state.session(sid) {
-                    Some(s) if s.backend == backend => {}
-                    Some(_) => {
+                    Some(s) if s.room == room && s.backend == backend => {}
+                    Some(s) if s.room == room => {
                         return error(
                             StatusCode::CONFLICT,
                             "that track is on a different SFU; rejoin the room",
                         )
                     }
-                    None => return unknown_session(),
+                    _ => return unknown_session(),
                 }
             }
         }
@@ -145,7 +148,7 @@ pub async fn renegotiate(
     Json(body): Json<Value>,
 ) -> Response {
     let backend = match own_session(&state, &user, &id) {
-        Ok(b) => b,
+        Ok(s) => s.backend,
         Err(r) => return r,
     };
     relay(
@@ -164,7 +167,7 @@ pub async fn close_tracks(
     Json(body): Json<Value>,
 ) -> Response {
     let backend = match own_session(&state, &user, &id) {
-        Ok(b) => b,
+        Ok(s) => s.backend,
         Err(r) => return r,
     };
     relay(
@@ -182,7 +185,7 @@ pub async fn get_session(
     Path(id): Path<String>,
 ) -> Response {
     let backend = match own_session(&state, &user, &id) {
-        Ok(b) => b,
+        Ok(s) => s.backend,
         Err(r) => return r,
     };
     relay(

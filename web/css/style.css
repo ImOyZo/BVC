@@ -22,15 +22,82 @@ input { font: inherit; }
 .muted { color: var(--muted); }
 .error { color: var(--danger); min-height: 1.2em; margin: 0; font-size: 14px; }
 
+.notice { color: var(--ok); margin: 0; font-size: 14px; }
+.notice:empty { display: none; }
+
 .screen { height: 100%; }
 
-/* ---------- Lobby ---------- */
-#lobby { display: grid; place-items: center; padding: 24px; }
-.lobby-card {
-  display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(280px, 1fr); gap: 32px;
-  width: min(980px, 100%); align-items: center;
+/* ---------- Lobby and admin pages ---------- */
+h2 { margin: 0; font-size: 18px; }
+.small { font-size: 13px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.row.between { justify-content: space-between; }
+.row.end { justify-content: flex-end; }
+.page { overflow-y: auto; }
+.page-header {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px 20px;
+  padding: 14px 24px; border-bottom: 1px solid var(--border);
 }
-@media (max-width: 760px) { .lobby-card { grid-template-columns: 1fr; } }
+.page-header h1 { margin: 0; font-size: 24px; letter-spacing: -0.3px; }
+.lobby-body {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 32px; align-items: start;
+  width: min(1200px, 100%); margin: 0 auto; padding: 28px 24px;
+}
+@media (max-width: 860px) { .lobby-body { grid-template-columns: minmax(0, 1fr); } }
+
+.lobby-body section { display: flex; flex-direction: column; gap: 10px; }
+.lobby-body .error:empty { display: none; }
+.rooms { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 14px; }
+.room-box {
+  display: flex; flex-direction: column; justify-content: space-between; gap: 14px; min-height: 120px;
+  padding: 16px; text-align: left; background: var(--panel); border: 1px solid var(--border);
+  border-radius: var(--radius); overflow-wrap: anywhere; transition: border-color .12s, background .12s;
+}
+.room-box:hover, .room-box:focus-visible { background: var(--panel-2); border-color: var(--accent); }
+.room-box.linked { border-color: var(--accent); }
+.room-box:disabled { opacity: .6; cursor: wait; }
+.room-box strong { font-size: 17px; }
+.room-box span { font-size: 13px; color: var(--muted); }
+.room-box.live span::before {
+  content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 50%;
+  background: var(--ok);
+}
+
+.admin-body {
+  display: flex; flex-direction: column; gap: 36px; width: min(1000px, 100%); margin: 0 auto;
+  padding: 28px 24px 60px;
+}
+.admin-body section { display: flex; flex-direction: column; gap: 14px; }
+.admin-body p { margin: 0; }
+.admin-list { display: flex; flex-direction: column; gap: 8px; }
+.admin-row {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px 20px;
+  padding: 12px 16px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+}
+.person { min-width: 0; overflow-wrap: anywhere; }
+.tag { margin-left: 8px; padding: 2px 8px; border-radius: 8px; background: var(--accent); font-size: 12px; }
+.tag.off { background: var(--danger); }
+.admin-rooms { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 14px; }
+.admin-room {
+  display: flex; flex-direction: column; gap: 12px; padding: 16px; background: var(--panel);
+  border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere;
+}
+.admin-room select {
+  width: 100%; margin-top: auto; padding: 9px; font: inherit; color: var(--text);
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+}
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 4px 4px 10px; border-radius: 8px; background: var(--panel-2); font-size: 14px; }
+.chip button { border: 0; border-radius: 6px; padding: 2px 6px; background: none; color: var(--muted); }
+.chip button:hover { background: var(--danger); color: var(--text); }
+.join-form.row { flex-direction: row; }
+.join-form.row input { flex: 1; min-width: 160px; }
+
+dialog {
+  width: min(400px, calc(100% - 32px)); padding: 22px; color: var(--text); background: var(--panel);
+  border: 1px solid var(--border); border-radius: var(--radius);
+}
+dialog::backdrop { background: rgba(0,0,0,.6); }
 
 .preview {
   position: relative; aspect-ratio: 16 / 9; background: #000; border-radius: var(--radius);
@@ -57,6 +124,9 @@ button.primary {
 }
 button.primary:hover { background: var(--accent-2); }
 button.primary:disabled { opacity: .6; cursor: wait; }
+button.primary.compact { padding: 7px 14px; border-radius: 8px; }
+button.primary.danger { background: var(--danger); }
+button.primary.danger:hover { background: #c93c40; }
 button.ghost {
   background: transparent; border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px;
 }
@@ -94,6 +164,8 @@ button.link { background: none; border: 0; padding: 0; color: #8ea1ff; text-deco
 .room-title .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
 .header-right { display: flex; align-items: center; gap: 14px; font-size: 14px; }
 
+.reconnecting { padding: 8px 18px; text-align: center; font-weight: 600; background: #7a4d00; }
+
 .call-body { flex: 1; display: flex; min-height: 0; }
 .stage { flex: 1; display: flex; flex-direction: column; gap: 10px; padding: 12px; min-width: 0; }
 .spotlight { display: none; flex: 1; min-height: 0; gap: 10px; }
@@ -122,6 +194,10 @@ button.link { background: none; border: 0; padding: 0; color: #8ea1ff; text-deco
 }
 .tile.cam-off .avatar { display: grid; }
 .tile.cam-off video { visibility: hidden; }
+.tile.reconnecting video, .tile.reconnecting .avatar { opacity: .35; }
+.tile.reconnecting::after {
+  content: "Reconnecting…"; position: absolute; inset: 0; display: grid; place-items: center; font-weight: 600;
+}
 .avatar span {
   width: clamp(48px, 22%, 110px); aspect-ratio: 1; border-radius: 50%; display: grid; place-items: center;
   font-size: clamp(18px, 3vw, 42px); font-weight: 700; color: #fff;

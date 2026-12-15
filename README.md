@@ -21,14 +21,19 @@ Rust server only holds the secret SFU tokens and tells everyone in a room who is
   When the room empties, the choice is cleared.
 - Either SFU can be left out. Own only means no fallback. Cloudflare only works like the
   original BVC.
-- If your SFU dies in the middle of a call, people already in the room lose media and need
-  to rejoin. Anyone who joins after that is moved to Cloudflare.
+- If your SFU dies in the middle of a call, everyone's client notices the lost media and
+  rejoins by itself, which moves the room to Cloudflare.
 
 ## Features (web v1)
 
-- Accounts: register, log in, log out (username + password, stored in MySQL/MariaDB)
-- Join with a room name (`/room/<name>` links are shareable)
-- Camera/mic preview in the lobby, mute (`M`) and camera (`V`) toggles
+- Accounts: register with an email and password; an admin approves the account before it can log in
+- Password reset by email, over any SMTP provider
+- Rooms: admins create them and add people. Everyone sees only the rooms they were added to, as
+  boxes to click, with who is in the call right now
+- Admin panel: approve or reject accounts, make admins, disable or delete accounts, change emails,
+  create, rename and delete rooms, add and remove people
+- Rejoins by itself after a network problem, without showing the person twice
+- Camera/mic preview before joining, mute (`M`) and camera (`V`) toggles
 - Switch microphone or camera during a call (arrow beside each button); the choice is remembered
 - Screen sharing (with tab/system audio where the browser allows it), shown in a spotlight area
   - Modes: game/video (1080p 60 fps, up to 8 Mbps), lighter (720p 60 fps, 4 Mbps), text (1440p 30 fps, 5 Mbps).
@@ -46,24 +51,33 @@ Rust server only holds the secret SFU tokens and tells everyone in a room who is
 4. Optional but recommended: **Realtime → TURN Server → Create**, copy the key ID and API
    token into `CF_TURN_KEY_ID` / `CF_TURN_KEY_TOKEN`. TURN relays media for people behind
    strict firewalls, whichever SFU the room uses.
-5. Database: create an empty MySQL 8+ / MariaDB 10.5+ database and run
-   [`server/migrations/001_auth.sql`](server/migrations/001_auth.sql) in it. Put the connection
+5. Database: create an empty MySQL 8+ / MariaDB 10.5+ database and run the files in
+   [`server/migrations/`](server/migrations) in it, in order, each one once. Put the connection
    in `DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD`, `DB_DATABASE`, and the path of the
    CA certificate in `CA_CERT` if your provider gives you one.
-6. Create your `.env` (each section of `.env.example` says what it is for):
+6. Optional: put your email provider's SMTP settings in `SMTP_*`, and the address people open
+   BVC at in `PUBLIC_URL`. Without this, password reset is off.
+7. Create your `.env` (each section of `.env.example` says what it is for):
 
    ```shell
    cp .env.example .env
    ```
 
-7. Run it from the project root:
+8. Run it from the project root:
 
    ```shell
    cargo run -p bvc-web
    ```
 
-8. Open http://localhost:8080, create an account, join a room. To test with a second person,
-   use another browser or a private window with a second account.
+9. Open http://localhost:8080 and create your account, then make it the first admin (from the
+   folder with your `.env`):
+
+   ```shell
+   cargo run -p bvc-web -- make-admin you@example.com   # or: ./bvc-web make-admin you@example.com
+   ```
+
+10. Log in, open **Admin panel**, add a room, and go back to join it. To test with a second person,
+    use another browser or a private window with a second account: an account can be in a room once.
 
 > Browsers only allow camera/mic on `https://` or `http://localhost`. To test from another
 > device on your network, put the server behind HTTPS (e.g. `cloudflared tunnel --url http://localhost:8080`).
@@ -76,15 +90,20 @@ server/src/
   main.rs             router, static file serving, CORS
   config.rs           env config (database, own SFU, Cloudflare fallback, TURN)
   db.rs               database connection pool (TLS with CA_CERT)
-  auth.rs             accounts, login sessions, login throttling
+  auth.rs             accounts, login sessions, login throttling, password resets
+  mail.rs             SMTP
+  admin.rs            admin panel API
+  rooms.rs            room list and who may join
   sfu.rs              SFU HTTP client: own-first/Cloudflare-fallback, Cloudflare TURN
   api.rs              /api/config and /api/sessions/* proxy routes (per-session SFU routing)
-  ws.rs               /api/rooms/{room}/ws presence, track announcements, chat
-  state.rs            in-memory rooms (with their SFU) and sessions
+  ws.rs               /api/rooms/{id}/ws presence, lost connections, track announcements, chat
+  state.rs            who is in which room right now (with its SFU), SFU sessions
 web/
   index.html, css/style.css
   js/sfu.js           WebRTC + SFU client (push / pull / close tracks)
-  js/app.js           lobby & call UI
+  js/app.js           login, lobby & call UI, reconnecting
+  js/admin.js         admin panel
+  js/api.js           backend requests and small UI helpers
 server/migrations/    SQL to run in your database
 ```
 
@@ -92,11 +111,28 @@ server/migrations/    SQL to run in your database
 
 - Passwords are stored as Argon2id hashes. A login lasts 30 days in an HttpOnly cookie, and the
   database only holds a SHA-256 of its token.
-- After 10 failed logins for one username, or 30 from one address, within 15 minutes, more
+- After 10 failed logins for one email, or 30 from one address, within 15 minutes, more
   attempts get `429`. Behind a proxy or tunnel set `TRUST_PROXY=true`, otherwise all visitors
   count as one address.
-- To block an account: `UPDATE users SET is_disabled = 1 WHERE username = '...';`
-  (takes effect within 30 seconds; a call in progress isn't cut off).
+- New accounts can't log in until an admin approves them. The first admin is made with
+  `bvc-web make-admin EMAIL`. The email address itself isn't verified, so approve people you know.
+- A reset link works once, for one hour, and an account can ask for 3 per hour. Using it logs out
+  every device. The reset page answers the same for emails without an account.
+- Disabling or deleting an account, or removing someone from a room, also ends their call.
+- Admins can join every room. They can't disable, delete or demote themselves, so one is always left.
+
+**Updating from the username version:** run `002_email_rooms_admin.sql`. Old accounts stay approved
+but have no email yet, so they can't log in. Set yours in the database, then run `make-admin`:
+`UPDATE users SET email = 'you@example.com' WHERE username = 'yourname';`
+You can set the others in the admin panel.
+
+## Lost connections
+
+- The server pings every 5 s and treats 15 s of silence as a lost connection. The person is shown as
+  "Reconnecting…" for another 15 s and then removed.
+- The client reconnects by itself, also when only the audio/video connection died, and continues a
+  running screen share. The new connection takes the old one's place, so nobody is shown twice.
+- An account can be in a room once. Joining from another tab or device ends the older one.
 
 ## Backend API
 
@@ -104,23 +140,33 @@ Everything except `/api/auth/*` needs a login and answers `401` without one.
 
 | Method | Route | Purpose |
 |---|---|---|
-| POST | `/api/auth/register` | Create an account (`username`, `password`, optional `displayName`) and log in |
-| POST | `/api/auth/login` | Log in (`username`, `password`) |
+| POST | `/api/auth/register` | Create an account (`email`, `password`, `displayName`), waiting for approval |
+| POST | `/api/auth/login` | Log in (`email`, `password`) |
+| POST | `/api/auth/forgot` | Email a password reset link (`email`) |
+| POST | `/api/auth/reset` | Set a new password (`token`, `password`) |
 | POST | `/api/auth/logout` | Log out this browser |
 | GET  | `/api/auth/me` | The logged-in user |
 | GET  | `/api/config` | ICE servers (Cloudflare STUN, plus TURN when configured) |
-| POST | `/api/sessions/new?room=…` | Create an SFU session (on the room's SFU) |
+| GET  | `/api/rooms` | Rooms you can join, and who is in them |
+| POST | `/api/sessions/new?room={id}` | Create an SFU session (you must be in the room) |
 | POST | `/api/sessions/{id}/tracks/new` | Push local tracks or pull remote ones |
 | PUT  | `/api/sessions/{id}/renegotiate` | Send SDP answer after a pull |
 | PUT  | `/api/sessions/{id}/tracks/close` | Stop tracks |
 | GET  | `/api/sessions/{id}` | Session state |
-| WS   | `/api/rooms/{room}/ws` | Room presence / signaling |
+| WS   | `/api/rooms/{id}/ws?client=…&rejoin=…` | Room presence / signaling |
+| GET  | `/api/admin/overview` | All accounts and rooms (admins only, like the rest below) |
+| PATCH, DELETE | `/api/admin/users/{id}` | `approve`, `isAdmin`, `disabled`, `email`; or delete |
+| POST | `/api/admin/rooms` | Create a room (`name`) |
+| PATCH, DELETE | `/api/admin/rooms/{id}` | Rename (`name`) or delete |
+| PUT, DELETE | `/api/admin/rooms/{id}/members/{user}` | Give or take away access |
 
 WebSocket messages (JSON, `type` field):
 client → server `publish`, `unpublish`, `state`, `chat`, `ping`;
-server → client `welcome`, `peer-joined`, `peer-updated`, `peer-left`, `chat`, `error`, `pong`.
+server → client `welcome`, `peer-joined`, `peer-replaced`, `peer-updated`, `peer-left`, `chat`, `error`,
+`pong`, `bye` (you are out, don't reconnect).
 
-An SFU session can only be changed by the account that created it. Rooms live in memory; restarting the server empties them.
+An SFU session can only be changed by the account that created it. Who is in a call lives in memory;
+after a server restart everyone rejoins by themselves.
 
 ## Desktop app (later)
 
@@ -130,7 +176,5 @@ own origin, so it will need a token-based login added first.
 
 ## TODO:
 
-- Private rooms (any logged-in user who knows a room name can join)
-- Changing or resetting a password
+- Changing a password while logged in, verifying email addresses
 - Speaker selection, simulcast
-- Reconnect after a dropped connection (currently returns you to the lobby)

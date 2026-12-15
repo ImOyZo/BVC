@@ -1,8 +1,6 @@
+import { openAdmin } from "./admin.js";
+import { $, API_BASE, api, h, toast } from "./api.js";
 import { SfuClient, setDegradation } from "./sfu.js";
-
-// The desktop app can set this before loading to point at a hosted backend.
-const API_BASE = window.CALLAPP_API_BASE ?? "";
-const $ = (id) => document.getElementById(id);
 
 // ---------------------------------------------------------------- icons
 const svg = (body) =>
@@ -22,14 +20,6 @@ const ICON = {
 };
 
 // ---------------------------------------------------------------- helpers
-function toast(text, isError = false) {
-  const el = document.createElement("div");
-  el.className = "toast" + (isError ? " err" : "");
-  el.textContent = text;
-  $("toasts").append(el);
-  setTimeout(() => el.remove(), 3600);
-}
-
 function colorFor(name) {
   let h = 0;
   for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360;
@@ -166,7 +156,6 @@ async function chooseDevice(kind, id) {
 
   switching = true;
   try {
-    try { await sfuReady; } catch { /* no media connection; still switch locally */ }
     // Close the old device first: phones and some browsers can't open two at once.
     old.stop();
     let track = await acquire(kind, id);
@@ -296,12 +285,22 @@ function updateLayout() {
 let ws = null;
 let sfu = null;
 let selfId = null;
-let roomName = null;
+let roomId = null;
 let myName = null;
-let sfuReady = null;
-let screenShare = null; // { stream, mids, trackNames, tile }
+let sfuReady = null; // resolves to the SfuClient once it is publishing
+let screenShare = null; // { stream, mode, mids, trackNames, tile }
 let screenCounter = 0;
 let leaving = false;
+let reconnecting = false;
+let mediaFailures = 0; // in a row, without a working media connection in between
+let cfg = null; // from /api/config
+let cfgAt = 0;
+let lastHeard = 0; // when the server last sent something
+let lastCheck = 0;
+
+/** Identifies this tab, so the server can tell "reconnecting" from "joined elsewhere". */
+const clientId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** peerId -> { info, tile, audioEl, screenTile, screenAudioEl, pulled: Map<trackName,{mid,kind}>, chain, retries } */
 const peers = new Map();
@@ -317,34 +316,104 @@ function sendState() {
 
 async function joinCall(room) {
   myName = me.displayName;
-  roomName = room;
-  history.replaceState(null, "", `/room/${encodeURIComponent(room)}`);
+  roomId = room.id;
+  await connect(false);
+  history.replaceState(null, "", `/room/${roomId}`);
+  lastCheck = Date.now();
+  setInterval(checkConnection, 5000);
+  window.addEventListener("online", onOnline);
+}
 
-  const cfg = await api("GET", "/config");
-
-  const wsUrl = new URL(`${API_BASE || location.origin}/api/rooms/${encodeURIComponent(room)}/ws`);
-  wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
-  ws = new WebSocket(wsUrl);
-
+/** Open the room's socket and enter once the server welcomes us. Also used to get back in. */
+async function connect(rejoin) {
+  // Reuse it when reconnecting: right after a network problem, a request may go out on a
+  // connection that died and hang, while a WebSocket always opens a new one. The TURN
+  // credentials in it last 24 hours.
+  if (!cfg || Date.now() - cfgAt > 12 * 3600_000) {
+    cfg = await api("GET", "/config");
+    cfgAt = Date.now();
+  }
+  const url = new URL(`${API_BASE || location.origin}/api/rooms/${roomId}/ws?client=${clientId}&rejoin=${rejoin}`);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  const sock = new WebSocket(url);
   await new Promise((resolve, reject) => {
-    ws.onopen = resolve;
-    ws.onerror = () => reject(new Error("Could not connect to the server"));
+    const fail = (message, kind) => {
+      clearTimeout(timer);
+      sock.onmessage = sock.onclose = null;
+      sock.close();
+      reject(Object.assign(new Error(message), { kind }));
+    };
+    const timer = setTimeout(() => fail("Could not connect to the server", "timeout"), rejoin ? 6000 : 10000);
+    sock.onclose = () => fail("Could not connect to the server", "closed");
+    sock.onmessage = (e) => {
+      const msg = JSON.parse(e.data);
+      if (msg.type === "bye") return fail(msg.message, "bye");
+      if (msg.type !== "welcome") return;
+      clearTimeout(timer);
+      ws = sock;
+      lastHeard = Date.now();
+      sock.onclose = reconnect;
+      sock.onmessage = (ev) => {
+        lastHeard = Date.now();
+        handleServerMsg(JSON.parse(ev.data));
+      };
+      enterRoom(msg);
+      resolve();
+    };
   });
-  ws.onerror = null;
-  ws.onclose = () => {
-    if (leaving) return;
-    leaving = true;
-    sounds.disconnect();
-    toast("Disconnected from the server", true);
-    setTimeout(() => location.assign(`/room/${encodeURIComponent(roomName)}`), 1500);
-  };
-  ws.onmessage = (e) => handleServerMsg(JSON.parse(e.data), cfg);
-  setInterval(() => send({ type: "ping" }), 25000);
+}
 
-  // Switch UI.
+/** Keep trying to get back into the room after the connection was lost. */
+async function reconnect() {
+  if (leaving || reconnecting) return;
+  reconnecting = true;
+  $("reconnecting").classList.remove("hidden");
+  sounds.disconnect();
+  ws.onclose = ws.onmessage = null;
+  ws.close(4000); // tells the server we are coming back, if it still hears us
+  for (let wait = 1000; !leaving; wait = Math.min(wait * 2, 10000)) {
+    try {
+      await connect(true);
+      break;
+    } catch (e) {
+      if (e.kind === "bye") return exit(e.message);
+      console.warn("reconnect failed, trying again", e);
+      if (e.kind === "timeout") continue; // that was long enough
+    }
+    // A refused WebSocket doesn't say why, so ask whether we are still logged in.
+    const loggedOut = await api("GET", "/auth/me", undefined, 3000).then(() => false, (e) => e.status === 401);
+    if (loggedOut) return exit("Your login has expired. Please log in again.");
+    // Try at once when the network comes back.
+    await Promise.race([sleep(wait), new Promise((r) => window.addEventListener("online", r, { once: true }))]);
+  }
+  reconnecting = false;
+  $("reconnecting").classList.add("hidden");
+  sounds.join();
+}
+
+/** Every 5 s: a dead connection often reports nothing, so notice when the server is silent. */
+function checkConnection() {
+  const now = Date.now();
+  // Browsers slow down timers of hidden tabs. Silence means nothing if we didn't ping.
+  const onTime = now - lastCheck < 10000;
+  lastCheck = now;
+  if (reconnecting) return;
+  if (onTime && now - lastHeard > 12000) reconnect();
+  else send({ type: "ping" });
+}
+
+/** The network changed, e.g. another Wi-Fi. Check soon whether the connection survived. */
+function onOnline() {
+  if (reconnecting) return;
+  const asked = Date.now();
+  send({ type: "ping" });
+  setTimeout(() => { if (lastHeard < asked) reconnect(); }, 4000);
+}
+
+function showCall(name) {
   $("lobby").classList.add("hidden");
   $("call").classList.remove("hidden");
-  $("room-name").textContent = room;
+  $("room-name").textContent = name;
   speaking.start();
   sounds.join();
   selfTile = createTile(myName, { self: true });
@@ -352,46 +421,111 @@ async function joinCall(room) {
   if (local.audio) speaking.watch("self", local.audio, selfTile.el);
 }
 
-async function setupSfu(cfg) {
-  sfu = new SfuClient({ apiBase: API_BASE, iceServers: cfg.iceServers, onTrack, room: roomName });
-  sfu.pc.addEventListener("iceconnectionstatechange", () => {
-    if (sfu.pc.iceConnectionState === "failed") toast("Media connection failed", true);
-  });
-  await sfu.connect();
-  if (local.audio) local.audio.enabled = prefs.micOn;
-  const pushed = await sfu.pushTracks([
-    { track: local.audio, kind: "audio", trackName: `${selfId}-audio` },
-    { track: local.video, kind: "video", trackName: `${selfId}-video` },
-  ]);
-  audioTx = pushed[0].transceiver;
-  videoTx = pushed[1].transceiver;
-  await sfu.waitForConnected();
-  send({
-    type: "publish",
-    sessionId: sfu.sessionId,
-    tracks: [
-      { trackName: `${selfId}-audio`, kind: "audio" },
-      { trackName: `${selfId}-video`, kind: "video" },
-    ],
-  });
-  sendState();
+/** Start from the server's list of who is here. After a reconnect, everything is rebuilt. */
+function enterRoom(welcome) {
+  if (!selfTile) showCall(welcome.roomName);
+  sfu?.close();
+  sfu = audioTx = videoTx = null;
+  for (const id of [...peers.keys()]) removePeer(id, { quiet: true });
+  if (screenShare) Object.assign(screenShare, { mids: [], trackNames: [] }); // those were in the old session
+  selfId = welcome.selfId;
+  welcome.peers.forEach(addPeer);
+  sfuReady = setupSfu();
+  sfuReady.catch((e) => console.warn("media setup stopped", e));
+  peers.forEach(queueSync);
 }
 
-function handleServerMsg(msg, cfg) {
-  switch (msg.type) {
-    case "welcome":
-      selfId = msg.selfId;
-      sfuReady = setupSfu(cfg).catch((e) => {
-        console.error(e);
-        toast(`Could not start media: ${e.message}`, true);
-        throw e;
+/**
+ * After a network problem the browser may still hold HTTP connections that died without
+ * notice (up to 6 per server), and requests on them hang. Use each once with a short
+ * timeout, so the dead ones are closed before the requests that matter.
+ */
+async function dropDeadConnections() {
+  const probe = () => api("GET", "/auth/me", undefined, 2500).catch(() => {});
+  await Promise.all(Array.from({ length: 6 }, probe));
+}
+
+/** Connect to the SFU and publish our tracks. Retries until it works or we left this connection. */
+async function setupSfu() {
+  const id = selfId;
+  const checkCurrent = () => {
+    if (leaving || selfId !== id) throw new Error("connection was replaced");
+  };
+  for (let wait = 2000; ; wait = Math.min(wait * 2, 15000)) {
+    const client = new SfuClient({
+      apiBase: API_BASE, iceServers: cfg.iceServers, room: roomId,
+      onTrack: (track, mid) => { if (client === sfu) onTrack(track, mid); },
+    });
+    sfu = client;
+    watchMedia(client);
+    try {
+      if (reconnecting || wait > 2000) await dropDeadConnections();
+      await client.connect();
+      if (local.audio) local.audio.enabled = prefs.micOn;
+      const pushed = await client.pushTracks([
+        { track: local.audio, kind: "audio", trackName: `${id}-audio` },
+        { track: local.video, kind: "video", trackName: `${id}-video` },
+      ]);
+      checkCurrent();
+      audioTx = pushed[0].transceiver;
+      videoTx = pushed[1].transceiver;
+      // The mic or camera may have been switched while we were connecting.
+      for (const [tx, track] of [[audioTx, local.audio], [videoTx, local.video]]) {
+        if (tx.sender.track !== track) await tx.sender.replaceTrack(track);
+      }
+      await client.waitForConnected();
+      checkCurrent();
+      send({
+        type: "publish",
+        sessionId: client.sessionId,
+        tracks: [
+          { trackName: `${id}-audio`, kind: "audio" },
+          { trackName: `${id}-video`, kind: "video" },
+        ],
       });
-      for (const info of msg.peers) queueSync(addPeer(info));
-      break;
+      sendState();
+      if (screenShare) publishScreen(client); // still sharing from before a reconnect
+      return client;
+    } catch (e) {
+      client.close();
+      checkCurrent();
+      console.error(e);
+      if (wait === 2000) toast(`Could not start media, trying again: ${e.message}`, true);
+      await sleep(wait);
+      checkCurrent();
+    }
+  }
+}
+
+/** Reconnect when the media connection dies, even if the server connection still works. */
+function watchMedia(client) {
+  let timer;
+  const lost = () => {
+    clearTimeout(timer);
+    if (client !== sfu || leaving || reconnecting) return;
+    // Something blocks media completely: stop, so we don't keep leaving and entering.
+    if (++mediaFailures > 3) return toast("No audio/video connection. Your network may be blocking it", true);
+    reconnect();
+  };
+  client.pc.addEventListener("iceconnectionstatechange", () => {
+    const state = client.pc.iceConnectionState;
+    clearTimeout(timer);
+    if (state === "connected" || state === "completed") mediaFailures = 0;
+    else if (state === "disconnected") timer = setTimeout(lost, 8000); // often recovers by itself
+    else if (state === "failed") lost();
+  });
+}
+
+function handleServerMsg(msg) {
+  switch (msg.type) {
     case "peer-joined":
       addPeer(msg.peer);
       sounds.join();
       toast(`${msg.peer.username} joined`);
+      break;
+    case "peer-replaced": // the same person on a new connection
+      removePeer(msg.peerId, { quiet: true });
+      addPeer(msg.peer);
       break;
     case "peer-updated": {
       const peer = peers.get(msg.peer.id) ?? addPeer(msg.peer);
@@ -408,6 +542,9 @@ function handleServerMsg(msg, cfg) {
       break;
     case "error":
       toast(msg.message, true);
+      break;
+    case "bye": // removed from the room, or joined from another device
+      exit(msg.message);
       break;
   }
 }
@@ -430,9 +567,10 @@ function addPeer(info) {
 function applyInfo(peer) {
   peer.tile.setMic(peer.info.micOn);
   peer.tile.setCam(peer.info.camOn);
+  peer.tile.el.classList.toggle("reconnecting", peer.info.reconnecting);
 }
 
-function removePeer(id) {
+function removePeer(id, { quiet = false } = {}) {
   const peer = peers.get(id);
   if (!peer) return;
   peers.delete(id);
@@ -445,18 +583,29 @@ function removePeer(id) {
   peer.audioEl.srcObject = null;
   peer.tile.remove();
   updateLayout();
+  if (quiet) return;
   sounds.leave();
   toast(`${peer.info.username} left`);
 }
 
 // Pull/close a peer's tracks so what we receive matches what they publish.
 function queueSync(peer) {
-  peer.chain = peer.chain.then(() => syncPeer(peer)).catch((e) => console.warn("sync", e));
+  peer.chain = peer.chain.then(() => syncPeer(peer)).catch((e) => {
+    console.warn("sync", e);
+    retrySync(peer);
+  });
+}
+
+function retrySync(peer) {
+  if (peer.retries >= 5 || peers.get(peer.info.id) !== peer) return;
+  peer.retries++;
+  setTimeout(() => queueSync(peer), 1000 * peer.retries);
 }
 
 async function syncPeer(peer) {
-  try { await sfuReady; } catch { return; }
-  if (peers.get(peer.info.id) !== peer) return;
+  let client;
+  try { client = await sfuReady; } catch { return; }
+  if (client !== sfu || peers.get(peer.info.id) !== peer) return;
   const { sessionId, tracks } = peer.info;
   const wanted = sessionId ? tracks : [];
   const wantedNames = new Set(wanted.map((t) => t.trackName));
@@ -470,14 +619,15 @@ async function syncPeer(peer) {
       detach(peer, p.kind);
     }
   }
-  if (toClose.length) await sfu.closeTracks(toClose);
+  if (toClose.length) await client.closeTracks(toClose);
 
   const toPull = wanted.filter((t) => !peer.pulled.has(t.trackName));
   if (!toPull.length) return;
 
-  const results = await sfu.pullTracks(
+  const results = await client.pullTracks(
     toPull.map((t) => ({ sessionId, trackName: t.trackName })),
     (mid, r) => {
+      if (client !== sfu) return;
       const t = toPull.find((x) => x.trackName === r.trackName);
       midMap.set(mid, { peerId: peer.info.id, kind: t.kind });
       peer.pulled.set(t.trackName, { mid, kind: t.kind });
@@ -488,15 +638,14 @@ async function syncPeer(peer) {
   if (peers.get(peer.info.id) !== peer) {
     const mids = [...peer.pulled.values()].map((p) => p.mid);
     peer.pulled.clear();
-    await sfu.closeTracks(mids);
+    if (client === sfu) await client.closeTracks(mids);
     return;
   }
 
   const failed = results.filter((r) => r.error);
-  if (failed.length && peer.retries < 5) {
-    peer.retries++;
+  if (failed.length) {
     console.warn("pull failed, retrying", failed);
-    setTimeout(() => queueSync(peer), 1000 * peer.retries);
+    retrySync(peer);
   } else {
     peer.retries = 0;
   }
@@ -561,11 +710,12 @@ const SCREEN_MODES = {
 function keepFullSize({ mid, transceiver: { sender } }, track, mode) {
   let wait = 8000;
   let next = Date.now() + wait;
+  const client = sfu;
   const timer = setInterval(async () => {
-    if (track.readyState === "ended") return clearInterval(timer);
+    if (track.readyState === "ended" || client !== sfu) return clearInterval(timer);
     if (Date.now() < next) return;
     let out, pair;
-    for (const s of (await sfu.pc.getStats()).values()) {
+    for (const s of (await client.pc.getStats()).values()) {
       if (s.type === "outbound-rtp" && s.mid === mid) out = s;
       if (s.type === "candidate-pair" && s.nominated) pair = s;
     }
@@ -601,7 +751,6 @@ function onScreenButton() {
 
 async function startScreen(mode) {
   if (screenShare) return;
-  try { await sfuReady; } catch { return; }
   let stream;
   try {
     stream = await navigator.mediaDevices.getDisplayMedia({
@@ -615,34 +764,50 @@ async function startScreen(mode) {
   } catch {
     return; // user cancelled
   }
-  const n = ++screenCounter;
+  if (screenShare || leaving) return stream.getTracks().forEach((t) => t.stop());
   const v = stream.getVideoTracks()[0];
-  const a = stream.getAudioTracks()[0];
   v.contentHint = mode.hint;
+  const tile = createTile(myName, { self: true, screen: true });
+  tile.video.srcObject = new MediaStream([v]);
+  const share = screenShare = { stream, mode, mids: [], trackNames: [], tile };
+  $("btn-screen").classList.add("active");
+  v.addEventListener("ended", () => { if (screenShare === share) stopScreen(); });
+  // If we are (re)connecting right now, setupSfu publishes it when it is done.
+  const client = sfu;
+  if (!audioTx || await sfuReady.catch(() => null) !== client) return;
+  if (screenShare === share && !share.trackNames.length) publishScreen(client);
+}
+
+/** Send the current screen share to the SFU and announce it. */
+async function publishScreen(client) {
+  const share = screenShare;
+  const { mode, stream } = share;
+  const n = ++screenCounter;
+  const a = stream.getAudioTracks()[0];
   const items = [{
-    track: v, kind: "video", trackName: `${selfId}-screen-${n}`, k: "screen",
+    track: stream.getVideoTracks()[0], kind: "video", trackName: `${selfId}-screen-${n}`, k: "screen",
     encoding: { maxBitrate: mode.maxBitrate, maxFramerate: mode.fps },
     codec: "video/H264", // most graphics cards encode it, which leaves the CPU to the game
     degradationPreference: mode.keep,
   }];
   if (a) items.push({ track: a, kind: "audio", trackName: `${selfId}-screenaudio-${n}`, k: "screen-audio" });
-
-  const tile = createTile(myName, { self: true, screen: true });
-  tile.video.srcObject = new MediaStream([v]);
-  screenShare = { stream, mids: [], trackNames: items.map((i) => i.trackName), tile };
-  $("btn-screen").classList.add("active");
-  v.addEventListener("ended", stopScreen);
+  share.mids = [];
+  share.trackNames = items.map((i) => i.trackName);
 
   try {
-    const pushed = await sfu.pushTracks(items);
-    screenShare.mids = pushed.map((p) => p.mid);
-    if (mode.keep === "balanced") keepFullSize(pushed[0], v, mode);
+    const pushed = await client.pushTracks(items);
+    if (client !== sfu) return; // reconnected meanwhile, which publishes it again
+    const mids = pushed.map((p) => p.mid);
+    if (screenShare !== share) return await client.closeTracks(mids); // stopped meanwhile
+    share.mids = mids;
+    if (mode.keep === "balanced") keepFullSize(pushed[0], items[0].track, mode);
     send({
       type: "publish",
-      sessionId: sfu.sessionId,
+      sessionId: client.sessionId,
       tracks: items.map((i) => ({ trackName: i.trackName, kind: i.k })),
     });
   } catch (e) {
+    if (client !== sfu || screenShare !== share) return;
     toast(`Screen share failed: ${e.message}`, true);
     stopScreen();
   }
@@ -696,86 +861,109 @@ function toggleChat(show = $("chat").classList.contains("hidden")) {
 }
 
 // ---------------------------------------------------------------- leave
-function leave() {
+/** End the call and go back to the lobby, which shows `notice` if there is one. */
+function exit(notice) {
   if (leaving) return;
   leaving = true;
-  sounds.unlock();
-  sounds.leave();
+  if (notice) {
+    sessionStorage.notice = notice;
+    sounds.disconnect();
+  } else {
+    sounds.leave();
+  }
   ws?.close();
   sfu?.close();
   screenShare?.stream.getTracks().forEach((t) => t.stop());
   local.audio?.stop();
   local.video?.stop();
-  // Give the leave chime time to play before the page navigates away.
-  setTimeout(() => location.assign("/"), 450);
+  // Give the chime time to play before the page navigates away.
+  setTimeout(() => location.assign("/"), notice ? 700 : 450);
 }
 
 // ---------------------------------------------------------------- account
-let me = null; // { username, displayName }
-let registering = false;
+let me = null; // { id, email, displayName, isAdmin }
+let authMode = "login";
+let resetToken = null; // from an emailed link
 
-async function api(method, path, body) {
-  const res = await fetch(`${API_BASE}/api${path}`, {
-    method,
-    headers: body ? { "Content-Type": "application/json" } : {},
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const err = new Error(data.errorDescription || `Server error ${res.status}`);
-    err.status = res.status;
-    throw err;
+const AUTH_MODES = {
+  login: { intro: "Log in to join your rooms.", submit: "Log in", other: "register", switch: "Create an account" },
+  register: { intro: "Create an account. An admin approves it before you can log in.", submit: "Create account", other: "login", switch: "Back to log in" },
+  forgot: { intro: "Enter your email to get a link for a new password.", submit: "Send link", other: "login", switch: "Back to log in" },
+  reset: { intro: "Choose a new password.", submit: "Save password", other: "login", switch: "Back to log in" },
+};
+
+function setMode(next) {
+  authMode = next;
+  const m = AUTH_MODES[authMode];
+  $("auth-intro").textContent = m.intro;
+  $("auth-submit").textContent = m.submit;
+  $("auth-switch").textContent = m.switch;
+  const fields = {
+    "auth-email": authMode !== "reset",
+    "auth-display": authMode === "register",
+    "auth-password": authMode !== "forgot",
+  };
+  for (const [id, show] of Object.entries(fields)) {
+    $(`${id}-row`).classList.toggle("hidden", !show);
+    $(id).disabled = !show; // hidden fields must not block the form
+    $(id).required = show;
   }
-  return data;
+  $("auth-forgot").classList.toggle("hidden", authMode !== "login" && authMode !== "reset");
+  const choosing = authMode === "register" || authMode === "reset";
+  $("auth-password-label").textContent = authMode === "reset" ? "New password" : "Password";
+  $("auth-password").autocomplete = choosing ? "new-password" : "current-password";
+  $("auth-password").placeholder = choosing ? "At least 8 characters" : "";
+  $("auth-password").minLength = choosing ? 8 : 0;
+  $("auth-password").value = "";
+  $("auth-error").textContent = $("auth-notice").textContent = "";
+  (authMode === "reset" ? $("auth-password") : $("auth-email")).focus();
 }
 
-function showAuth(message = "") {
+/** Each returns the mode to show next and a message for it, or nothing when logged in. */
+const AUTH_ACTIONS = {
+  async login(email, password) {
+    showLobby((await api("POST", "/auth/login", { email, password })).user);
+  },
+  async register(email, password) {
+    await api("POST", "/auth/register", { email, password, displayName: $("auth-display").value.trim() });
+    return ["login", "Account created. You can log in once an admin approves it."];
+  },
+  async forgot(email) {
+    await api("POST", "/auth/forgot", { email });
+    return ["login", "If that email has an account, a link is on its way. It works for one hour."];
+  },
+  async reset(_, password) {
+    await api("POST", "/auth/reset", { token: resetToken, password });
+    return ["login", "Password changed. Log in with the new one."];
+  },
+};
+
+function showAuth(message = "", next = "login") {
   me = null;
   // Turn the camera and mic off while nobody is logged in.
   local.audio?.stop();
   local.video?.stop();
   local.audio = local.video = null;
-  $("lobby").classList.add("hidden");
+  for (const id of ["lobby", "admin"]) $(id).classList.add("hidden");
   $("auth").classList.remove("hidden");
-  setRegistering(false);
+  setMode(next);
   $("auth-error").textContent = message;
-  $("auth-username").focus();
-}
-
-function showLobby(user) {
-  me = user;
-  $("me-name").textContent = user.displayName;
-  $("auth").classList.add("hidden");
-  $("lobby").classList.remove("hidden");
-  $("join-btn").focus();
-  initMedia();
-}
-
-function setRegistering(on) {
-  registering = on;
-  $("auth-intro").textContent = on ? "Create an account to join calls." : "Log in to join calls.";
-  $("auth-display-row").classList.toggle("hidden", !on);
-  $("auth-submit").textContent = on ? "Create account" : "Log in";
-  $("auth-switch-text").textContent = on ? "Already have an account?" : "New here?";
-  $("auth-switch").textContent = on ? "Log in" : "Create an account";
-  $("auth-password").autocomplete = on ? "new-password" : "current-password";
-  $("auth-password").placeholder = on ? "At least 8 characters" : "";
-  $("auth-password").minLength = on ? 8 : 0;
-  $("auth-error").textContent = "";
 }
 
 function initAuth() {
-  $("auth-switch").onclick = () => setRegistering(!registering);
+  $("auth-switch").onclick = () => setMode(AUTH_MODES[authMode].other);
+  $("auth-forgot").onclick = () => setMode("forgot");
   $("auth-form").onsubmit = async (e) => {
     e.preventDefault();
-    const body = { username: $("auth-username").value.trim(), password: $("auth-password").value };
-    if (registering) body.displayName = $("auth-display").value.trim();
     $("auth-submit").disabled = true;
-    $("auth-error").textContent = "";
+    $("auth-error").textContent = $("auth-notice").textContent = "";
     try {
-      const { user } = await api("POST", registering ? "/auth/register" : "/auth/login", body);
+      const next = await AUTH_ACTIONS[authMode]($("auth-email").value.trim(), $("auth-password").value);
       $("auth-password").value = "";
-      showLobby(user);
+      if (next) {
+        setMode(next[0]);
+        $("auth-notice").textContent = next[1];
+      }
     } catch (err) {
       $("auth-error").textContent = err.message;
     } finally {
@@ -792,13 +980,89 @@ function initAuth() {
   };
 }
 
+// ---------------------------------------------------------------- lobby
+let shownRooms = null; // what is on screen, as JSON
+let linkedRoom = Number(location.pathname.match(/^\/room\/(\d+)/)?.[1]) || null; // from a room link
+let joining = false;
+
+function showLobby(user) {
+  me = user;
+  $("me-name").textContent = user.displayName;
+  $("open-admin").classList.toggle("hidden", !user.isAdmin);
+  $("auth").classList.add("hidden");
+  $("lobby").classList.remove("hidden");
+  $("lobby-error").textContent = sessionStorage.notice ?? "";
+  delete sessionStorage.notice;
+  shownRooms = null;
+  loadRooms();
+  initMedia();
+}
+
+/** Fetch and show the rooms. Runs every few seconds while the lobby is open. */
+async function loadRooms() {
+  let rooms;
+  try {
+    ({ rooms } = await api("GET", "/rooms"));
+  } catch (err) {
+    if (err.status === 401 && me) showAuth("Your login has expired. Please log in again.");
+    else if (shownRooms === null) $("lobby-error").textContent = err.message;
+    return;
+  }
+  if (linkedRoom && !rooms.some((r) => r.id === linkedRoom)) {
+    $("lobby-error").textContent ||= "That room doesn't exist, or you haven't been added to it.";
+    linkedRoom = null;
+  }
+  const json = JSON.stringify(rooms);
+  if (json === shownRooms || joining) return; // redrawing would interrupt a click
+  shownRooms = json;
+  $("rooms").replaceChildren(...(rooms.length ? rooms.map(roomBox) : [
+    h("p", { className: "muted" }, me.isAdmin
+      ? "There are no rooms yet. Add one in the admin panel."
+      : "You haven't been added to a room yet. Ask an admin."),
+  ]));
+}
+
+function roomBox(room) {
+  const n = room.people.length;
+  return h("button", {
+    type: "button",
+    className: "room-box" + (n ? " live" : "") + (room.id === linkedRoom ? " linked" : ""),
+    onclick: () => enterFromLobby(room),
+  }, h("strong", {}, room.name), h("span", {}, n ? `${n} in call: ${room.people.join(", ")}` : "Nobody here yet"));
+}
+
+async function enterFromLobby(room) {
+  if (joining) return;
+  joining = true;
+  const boxes = $("rooms").querySelectorAll("button");
+  boxes.forEach((b) => { b.disabled = true; });
+  $("lobby-error").textContent = "";
+  sounds.unlock(); // inside the click, so the browser allows audio
+  try {
+    await joinCall(room);
+  } catch (err) {
+    console.error(err);
+    boxes.forEach((b) => { b.disabled = false; });
+    joining = false;
+    if (err.status === 401) showAuth("Your login has expired. Please log in again.");
+    else $("lobby-error").textContent = err.message;
+  }
+}
+
 async function start() {
   initLobby();
   initAuth();
+  if (location.pathname === "/reset" && location.hash) {
+    resetToken = location.hash.slice(1);
+    history.replaceState(null, "", "/"); // keep the token out of the history
+    return showAuth("", "reset");
+  }
   try {
     showLobby((await api("GET", "/auth/me")).user);
   } catch (err) {
-    showAuth(err.status === 401 ? "" : err.message);
+    const notice = sessionStorage.notice ?? "";
+    delete sessionStorage.notice;
+    showAuth(err.status === 401 ? notice : err.message);
   }
 }
 
@@ -808,11 +1072,23 @@ function initLobby() {
   $("btn-chat").insertAdjacentHTML("afterbegin", ICON.chat);
   $("btn-leave").innerHTML = ICON.leave;
 
-  const m = location.pathname.match(/^\/room\/([^/]+)/);
-  $("room").value = m
-    ? decodeURIComponent(m[1])
-    : new URLSearchParams(location.search).get("room") ||
-      `room-${Math.random().toString(36).slice(2, 8)}`;
+  setInterval(() => {
+    if (!document.hidden && !$("lobby").classList.contains("hidden")) loadRooms();
+  }, 5000);
+  $("open-admin").onclick = async () => {
+    try {
+      await openAdmin(me);
+      $("lobby").classList.add("hidden");
+      $("admin").classList.remove("hidden");
+    } catch (err) {
+      $("lobby-error").textContent = err.message;
+    }
+  };
+  $("close-admin").onclick = () => {
+    $("admin").classList.add("hidden");
+    $("lobby").classList.remove("hidden");
+    loadRooms();
+  };
 
   $("preview-mic").onclick = $("btn-mic").onclick = toggleMic;
   $("preview-cam").onclick = $("btn-cam").onclick = toggleCam;
@@ -840,10 +1116,13 @@ function initLobby() {
   }
   $("btn-chat").onclick = () => toggleChat();
   $("chat-close").onclick = () => toggleChat(false);
-  $("btn-leave").onclick = leave;
+  $("btn-leave").onclick = () => {
+    sounds.unlock();
+    exit();
+  };
   $("copy-link").onclick = async () => {
-    await navigator.clipboard.writeText(`${location.origin}/room/${encodeURIComponent(roomName)}`);
-    toast("Invite link copied");
+    await navigator.clipboard.writeText(`${location.origin}/room/${roomId}`);
+    toast("Link copied. It works for people added to this room");
   };
 
   $("chat-form").onsubmit = (e) => {
@@ -852,24 +1131,6 @@ function initLobby() {
     if (!text) return;
     send({ type: "chat", text });
     $("chat-input").value = "";
-  };
-
-  $("join-form").onsubmit = async (e) => {
-    e.preventDefault();
-    const room = $("room").value.trim();
-    if (!room) return;
-    $("join-btn").disabled = true;
-    $("lobby-error").textContent = "";
-    sounds.unlock(); // inside the click, so the browser allows audio
-
-    try {
-      await joinCall(room);
-    } catch (err) {
-      console.error(err);
-      $("join-btn").disabled = false;
-      if (err.status === 401) showAuth("Your login has expired. Please log in again.");
-      else $("lobby-error").textContent = err.message;
-    }
   };
 
   document.addEventListener("keydown", (e) => {

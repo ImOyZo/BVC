@@ -7,33 +7,42 @@
   <link rel="stylesheet" href="/css/style.css" />
 </head>
 <body>
-  <!-- ============ Log in / register ============ -->
+  <!-- ============ Log in / register / reset password ============ -->
   <main id="auth" class="screen hidden">
     <form id="auth-form" class="join-form auth-card">
       <h1>BVC</h1>
       <p id="auth-intro" class="muted"></p>
-      <label>Username
-        <input id="auth-username" name="username" minlength="3" maxlength="32" required
-               pattern="[A-Za-z0-9._\-]+" title="Letters, digits, dot, - and _ only"
+      <label id="auth-email-row">Email
+        <input id="auth-email" name="email" type="email" maxlength="254" required
                autocomplete="username" autocapitalize="none" spellcheck="false" />
       </label>
-      <label id="auth-display-row">Display name (optional)
+      <label id="auth-display-row">Display name
         <input id="auth-display" name="displayName" maxlength="32" autocomplete="nickname"
                placeholder="Shown to others in calls" />
       </label>
-      <label>Password
+      <label id="auth-password-row"><span id="auth-password-label">Password</span>
         <input id="auth-password" name="password" type="password" maxlength="128" required />
       </label>
       <button id="auth-submit" class="primary" type="submit"></button>
       <p id="auth-error" class="error" role="alert"></p>
-      <p class="muted"><span id="auth-switch-text"></span>
-        <button id="auth-switch" class="link" type="button"></button></p>
+      <p id="auth-notice" class="notice" role="status"></p>
+      <p class="muted row between">
+        <button id="auth-switch" class="link" type="button"></button>
+        <button id="auth-forgot" class="link" type="button">Forgot password?</button></p>
     </form>
   </main>
 
   <!-- ============ Lobby ============ -->
-  <main id="lobby" class="screen hidden">
-    <div class="lobby-card">
+  <main id="lobby" class="screen page hidden">
+    <header class="page-header">
+      <h1>BVC</h1>
+      <div class="row">
+        <span class="muted">Logged in as <strong id="me-name"></strong></span>
+        <button id="open-admin" class="ghost hidden" type="button">Admin panel</button>
+        <button id="logout" class="ghost" type="button">Log out</button>
+      </div>
+    </header>
+    <div class="lobby-body">
       <div class="preview">
         <video id="preview-video" autoplay playsinline muted></video>
         <div id="preview-off" class="preview-off hidden">Camera is off</div>
@@ -42,18 +51,40 @@
           <button id="preview-cam" class="ctl" title="Toggle camera"></button>
         </div>
       </div>
-      <form id="join-form" class="join-form" autocomplete="off">
-        <h1>BVC</h1>
-        <p class="muted">Voice, video & screen sharing. Pick a room.</p>
-        <p class="muted">Logged in as <strong id="me-name"></strong>
-          <button id="logout" class="link" type="button">Log out</button></p>
-        <label>Room
-          <input id="room" maxlength="64" required pattern="[A-Za-z0-9_\-]+"
-                 title="Letters, digits, - and _ only" placeholder="e.g. team-standup" />
-        </label>
-        <button id="join-btn" class="primary" type="submit">Join room</button>
-        <p id="lobby-error" class="error"></p>
-      </form>
+      <section>
+        <h2>Your rooms</h2>
+        <p id="lobby-error" class="error" role="alert"></p>
+        <div id="rooms" class="rooms"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ============ Admin panel ============ -->
+  <main id="admin" class="screen page hidden">
+    <header class="page-header">
+      <h1>Admin panel</h1>
+      <div class="row">
+        <button id="admin-refresh" class="ghost" type="button">Refresh</button>
+        <button id="close-admin" class="ghost" type="button">Back to rooms</button>
+      </div>
+    </header>
+    <div class="admin-body">
+      <section>
+        <h2>Waiting for approval</h2>
+        <div id="admin-waiting" class="admin-list"></div>
+      </section>
+      <section>
+        <h2>Rooms</h2>
+        <form id="room-form" class="join-form row" autocomplete="off">
+          <input id="new-room" maxlength="64" required placeholder="New room name" aria-label="New room name" />
+          <button class="primary compact" type="submit">Add room</button>
+        </form>
+        <div id="admin-rooms" class="admin-rooms"></div>
+      </section>
+      <section>
+        <h2>Accounts</h2>
+        <div id="admin-users" class="admin-list"></div>
+      </section>
     </div>
   </main>
 
@@ -63,9 +94,11 @@
       <div class="room-title"><span class="dot"></span><span id="room-name"></span></div>
       <div class="header-right">
         <span id="people-count" class="muted"></span>
-        <button id="copy-link" class="ghost">Copy invite link</button>
+        <button id="copy-link" class="ghost">Copy room link</button>
       </div>
     </header>
+
+    <div id="reconnecting" class="reconnecting hidden" role="status">Connection lost. Reconnecting…</div>
 
     <section class="call-body">
       <div id="stage" class="stage">

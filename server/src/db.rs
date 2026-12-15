@@ -27,11 +27,18 @@ pub async fn connect(cfg: &DbConfig) -> Result<MySqlPool> {
         None => opts.ssl_mode(MySqlSslMode::Preferred),
     };
 
-    MySqlPoolOptions::new()
+    let pool = MySqlPoolOptions::new()
         .max_connections(10)
         .min_connections(1)
         .acquire_timeout(Duration::from_secs(10))
         .connect_with(opts)
         .await
-        .context("could not connect to the database (check DB_* and CA_CERT in .env)")
+        .context("could not connect to the database (check DB_* and CA_CERT in .env)")?;
+
+    // Say which step was missed now, instead of failing on the first login.
+    sqlx::query("SELECT u.email, m.room_id FROM users u LEFT JOIN room_members m ON m.user_id = u.id LIMIT 0")
+        .execute(&pool)
+        .await
+        .context("the database tables are missing or old: run the files in server/migrations/ in order")?;
+    Ok(pool)
 }

@@ -147,6 +147,28 @@ impl SfuClient {
         Err(last_err)
     }
 
+    /// Stop everything a session sends and receives. Best effort: sessions also time out.
+    pub async fn end_session(&self, backend: Backend, id: &str) {
+        let path = format!("/sessions/{id}");
+        let Ok(r) = self.call(backend, Method::GET, &path, None).await else { return };
+        let mids: Vec<Value> = r.body["tracks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("mid").filter(|m| m.is_string()))
+            .map(|mid| json!({ "mid": mid }))
+            .collect();
+        if mids.is_empty() {
+            return;
+        }
+        let body = json!({ "tracks": mids, "force": true });
+        match self.call(backend, Method::PUT, &format!("{path}/tracks/close"), Some(body)).await {
+            Ok(r) if r.status.is_success() => {}
+            Ok(r) => tracing::debug!("could not end session {id}: {}", r.status),
+            Err(e) => tracing::debug!("could not end session {id}: {e}"),
+        }
+    }
+
     /// ICE servers for browsers: Cloudflare STUN, plus Cloudflare TURN when a TURN key is set.
     /// TURN relays to any SFU, so this is the same whichever SFU carries the media.
     pub async fn ice_servers(&self) -> Value {

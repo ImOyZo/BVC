@@ -1,10 +1,12 @@
 //! Accounts and login sessions.
 //!
 //! The browser holds a random token in an HttpOnly cookie; the database only stores its
-//! SHA-256. Handlers that need a signed-in user take an [`AuthUser`] argument.
+//! SHA-256. Handlers that need a signed-in user take an [`AuthUser`] argument, and admin
+//! handlers take an [`AdminUser`].
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -23,13 +25,16 @@ use sha2::{Digest, Sha256};
 use sqlx::MySqlPool;
 use tokio::sync::Semaphore;
 
+use crate::config::Config;
+use crate::mail::Mailer;
 use crate::state::Shared;
 
 const COOKIE: &str = "bvc_session";
 const SESSION_DAYS: u32 = 30;
 /// Failed logins allowed per 15 minutes before answering 429.
-const MAX_FAILS_PER_USERNAME: i64 = 10;
+const MAX_FAILS_PER_EMAIL: i64 = 10;
 const MAX_FAILS_PER_IP: i64 = 30;
+const MAX_RESETS_PER_HOUR: i64 = 3;
 /// How long a checked session is trusted without asking the database again. Starting a
 /// call makes many requests in a row, and the database may be far away.
 const CACHE_TTL: Duration = Duration::from_secs(30);
@@ -37,21 +42,31 @@ const CACHE_TTL: Duration = Duration::from_secs(30);
 type TokenHash = [u8; 32];
 
 pub struct Auth {
-    db: MySqlPool,
+    pub db: MySqlPool,
     trust_proxy: bool,
+    /// Sends password resets. None when SMTP isn't configured.
+    mailer: Option<Mailer>,
+    /// Where reset links point. Never taken from the request, which an attacker controls.
+    public_url: String,
     cache: Mutex<HashMap<TokenHash, (AuthUser, Instant)>>,
+    /// Counts [`Auth::forget_cached`] calls, so a lookup that was already running can't put
+    /// outdated permissions back in the cache.
+    cache_version: AtomicU64,
     /// Argon2 is deliberately heavy, so only a few hashes run at once.
     hash_slots: Semaphore,
-    /// Checked when the username doesn't exist, so both cases take equally long.
+    /// Checked when the account doesn't exist, so both cases take equally long.
     dummy_hash: String,
 }
 
 impl Auth {
-    pub fn new(db: MySqlPool, trust_proxy: bool) -> anyhow::Result<Self> {
+    pub fn new(db: MySqlPool, cfg: &Config) -> anyhow::Result<Self> {
         Ok(Self {
             db,
-            trust_proxy,
+            trust_proxy: cfg.trust_proxy,
+            mailer: cfg.smtp.as_ref().map(Mailer::new).transpose()?,
+            public_url: cfg.public_url.clone().unwrap_or_default(),
             cache: Mutex::new(HashMap::new()),
+            cache_version: AtomicU64::new(0),
             hash_slots: Semaphore::new(4),
             dummy_hash: hash_password("not a real password")
                 .map_err(|e| anyhow::anyhow!("argon2: {e}"))?,
@@ -64,16 +79,18 @@ impl Auth {
                 return Ok(Some(user.clone()));
             }
         }
-        let row: Option<(u64, u64, String, String)> = sqlx::query_as(
-            "SELECT s.id, u.id, u.username, u.display_name
+        let version = self.version();
+        let row: Option<(u64, u64, Option<String>, String, bool)> = sqlx::query_as(
+            "SELECT s.id, u.id, u.email, u.display_name, u.is_admin
              FROM user_sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = ? AND s.revoked_at IS NULL
-               AND s.expires_at > NOW(3) AND u.is_disabled = 0",
+               AND s.expires_at > NOW(3)
+               AND u.is_disabled = 0 AND u.approved_at IS NOT NULL",
         )
         .bind(&token[..])
         .fetch_optional(&self.db)
         .await?;
-        let Some((session_id, id, username, display_name)) = row else {
+        let Some((session_id, id, email, display_name, is_admin)) = row else {
             self.cache.lock().unwrap().remove(token);
             return Ok(None);
         };
@@ -86,19 +103,80 @@ impl Auth {
         .execute(&self.db)
         .await?;
 
-        let user = AuthUser { id, username, display_name };
-        self.cache
-            .lock()
-            .unwrap()
-            .insert(*token, (user.clone(), Instant::now()));
+        let user = AuthUser { id, email: email.unwrap_or_default(), display_name, is_admin };
+        let mut cache = self.cache.lock().unwrap();
+        if self.version() == version {
+            cache.insert(*token, (user.clone(), Instant::now()));
+        }
         Ok(Some(user))
+    }
+
+    /// Changes whenever accounts or room access may have changed.
+    pub fn version(&self) -> u64 {
+        self.cache_version.load(Ordering::SeqCst)
+    }
+
+    /// Make every login be checked against the database again. Call after changing accounts.
+    pub fn forget_cached(&self) {
+        let mut cache = self.cache.lock().unwrap();
+        self.cache_version.fetch_add(1, Ordering::SeqCst);
+        cache.clear();
+    }
+
+    /// Email a reset link if `email` belongs to a usable account.
+    async fn send_reset(&self, email: &str) -> anyhow::Result<()> {
+        let Some(mailer) = &self.mailer else { return Ok(()) };
+        let account: Option<(u64, String)> = sqlx::query_as(
+            "SELECT id, display_name FROM users WHERE email = ? AND is_disabled = 0",
+        )
+        .bind(email)
+        .fetch_optional(&self.db)
+        .await?;
+        let Some((user_id, name)) = account else { return Ok(()) };
+
+        let token = new_token();
+        // Insert first and count after, so parallel requests all count towards the limit.
+        let id = sqlx::query(
+            "INSERT INTO password_resets (user_id, token_hash, expires_at)
+             VALUES (?, ?, NOW(3) + INTERVAL 1 HOUR)",
+        )
+        .bind(user_id)
+        .bind(&hash_token(&token)[..])
+        .execute(&self.db)
+        .await?
+        .last_insert_id();
+        let (recent,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM password_resets
+             WHERE user_id = ? AND created_at > NOW(3) - INTERVAL 1 HOUR",
+        )
+        .bind(user_id)
+        .fetch_one(&self.db)
+        .await?;
+        if recent > MAX_RESETS_PER_HOUR {
+            sqlx::query("DELETE FROM password_resets WHERE id = ?")
+                .bind(id)
+                .execute(&self.db)
+                .await?;
+            tracing::warn!(user_id, "too many password reset requests, email not sent");
+            return Ok(());
+        }
+
+        // After the #, so the token never shows up in a proxy's or server's access log.
+        let link = format!("{}/reset#{token}", self.public_url);
+        let text = format!(
+            "Hi {name},\n\n\
+             Open this link to choose a new BVC password. It works once, within the next hour:\n\n\
+             {link}\n\n\
+             If you didn't ask for this, ignore this email. Your password stays the same.\n"
+        );
+        mailer.send(email, "Reset your BVC password", text).await?;
+        tracing::info!(user_id, "password reset email sent");
+        Ok(())
     }
 
     /// Create a login session and return the Set-Cookie value.
     async fn start_session(&self, user_id: u64, client: &Client) -> Result<String, AuthError> {
-        let mut raw = [0u8; 32];
-        OsRng.fill_bytes(&mut raw);
-        let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let token = new_token();
 
         sqlx::query(
             "INSERT INTO user_sessions (user_id, token_hash, expires_at, ip, user_agent)
@@ -123,6 +201,12 @@ impl Auth {
         tokio::task::spawn_blocking(f).await.map_err(|_| AuthError::Internal)
     }
 
+    async fn hash(&self, password: String) -> Result<String, AuthError> {
+        self.heavy(move || hash_password(&password))
+            .await?
+            .map_err(|_| AuthError::Internal)
+    }
+
     /// Delete expired rows. Called periodically from `main`.
     pub async fn cleanup(&self) {
         self.cache
@@ -132,6 +216,7 @@ impl Auth {
         for sql in [
             "DELETE FROM user_sessions WHERE expires_at < NOW(3)",
             "DELETE FROM login_attempts WHERE created_at < NOW(3) - INTERVAL 1 DAY",
+            "DELETE FROM password_resets WHERE created_at < NOW(3) - INTERVAL 1 DAY",
         ] {
             if let Err(e) = sqlx::query(sql).execute(&self.db).await {
                 tracing::warn!("auth cleanup failed: {e}");
@@ -147,10 +232,28 @@ pub enum AuthError {
     NotSignedIn,
     WrongCredentials,
     Disabled,
-    UsernameTaken,
+    NotApproved,
+    NotAdmin,
+    EmailTaken,
+    RoomNameTaken,
+    NotFound,
+    EmailOff,
+    BadResetLink,
     TooManyAttempts,
     Database(sqlx::Error),
     Internal,
+}
+
+const BAD_EMAIL: AuthError = AuthError::BadInput("Enter a valid email address");
+
+impl AuthError {
+    /// For writes that can only clash on the email column.
+    pub fn or_email_taken(e: sqlx::Error) -> Self {
+        match &e {
+            sqlx::Error::Database(d) if d.is_unique_violation() => Self::EmailTaken,
+            _ => Self::Database(e),
+        }
+    }
 }
 
 impl From<sqlx::Error> for AuthError {
@@ -164,9 +267,24 @@ impl IntoResponse for AuthError {
         let (status, msg) = match self {
             Self::BadInput(m) => (StatusCode::BAD_REQUEST, m),
             Self::NotSignedIn => (StatusCode::UNAUTHORIZED, "please log in"),
-            Self::WrongCredentials => (StatusCode::UNAUTHORIZED, "Wrong username or password"),
+            Self::WrongCredentials => (StatusCode::UNAUTHORIZED, "Wrong email or password"),
             Self::Disabled => (StatusCode::FORBIDDEN, "This account is disabled"),
-            Self::UsernameTaken => (StatusCode::CONFLICT, "That username is already taken"),
+            Self::NotApproved => (
+                StatusCode::FORBIDDEN,
+                "Your account is still waiting for an admin to approve it",
+            ),
+            Self::NotAdmin => (StatusCode::FORBIDDEN, "Only admins can do that"),
+            Self::EmailTaken => (StatusCode::CONFLICT, "That email already has an account"),
+            Self::RoomNameTaken => (StatusCode::CONFLICT, "There is already a room with that name"),
+            Self::NotFound => (StatusCode::NOT_FOUND, "That no longer exists"),
+            Self::EmailOff => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Password reset emails are not set up on this server",
+            ),
+            Self::BadResetLink => (
+                StatusCode::BAD_REQUEST,
+                "This reset link is no longer valid. Ask for a new one",
+            ),
             Self::TooManyAttempts => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many failed logins. Try again in 15 minutes",
@@ -187,13 +305,19 @@ impl IntoResponse for AuthError {
 #[derive(Clone, Debug)]
 pub struct AuthUser {
     pub id: u64,
-    pub username: String,
+    pub email: String,
     pub display_name: String,
+    pub is_admin: bool,
 }
 
 impl AuthUser {
     fn json(&self) -> serde_json::Value {
-        json!({ "user": { "username": self.username, "displayName": self.display_name } })
+        json!({ "user": {
+            "id": self.id,
+            "email": self.email,
+            "displayName": self.display_name,
+            "isAdmin": self.is_admin,
+        } })
     }
 }
 
@@ -207,6 +331,22 @@ impl FromRequestParts<Shared> for AuthUser {
             .find_session(&hash_token(token))
             .await?
             .ok_or(AuthError::NotSignedIn)
+    }
+}
+
+/// A signed-in admin. Using this as a handler argument makes the route admin-only.
+pub struct AdminUser(pub AuthUser);
+
+impl FromRequestParts<Shared> for AdminUser {
+    type Rejection = AuthError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, AuthError> {
+        let user = AuthUser::from_request_parts(parts, state).await?;
+        if user.is_admin {
+            Ok(Self(user))
+        } else {
+            Err(AuthError::NotAdmin)
+        }
     }
 }
 
@@ -258,71 +398,41 @@ impl FromRequestParts<Shared> for Client {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterBody {
-    username: String,
+    email: String,
     password: String,
-    display_name: Option<String>,
+    display_name: String,
 }
 
-/// POST /api/auth/register - create an account and log in.
+/// POST /api/auth/register - create an account. It can log in once an admin approves it.
 pub async fn register(
     State(state): State<Shared>,
-    client: Client,
     Json(body): Json<RegisterBody>,
 ) -> Result<Response, AuthError> {
-    let username = body.username.trim().to_string();
-    if !valid_username(&username) {
-        return Err(AuthError::BadInput(
-            "Username must be 3-32 characters: letters, digits, dot, - or _",
-        ));
-    }
-    if !(8..=128).contains(&body.password.chars().count()) {
-        return Err(AuthError::BadInput("Password must be 8-128 characters"));
-    }
-    let display_name = body
-        .display_name
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| username.clone());
-    if display_name.chars().count() > 32 || display_name.chars().any(char::is_control) {
-        return Err(AuthError::BadInput("Display name must be at most 32 characters"));
+    let email = clean_email(&body.email).ok_or(BAD_EMAIL)?;
+    check_password_length(&body.password)?;
+    let display_name = body.display_name.trim().to_string();
+    if !(1..=32).contains(&display_name.chars().count())
+        || display_name.chars().any(char::is_control)
+    {
+        return Err(AuthError::BadInput("Display name must be 1-32 characters"));
     }
 
     let auth = &state.auth;
-    let password = body.password;
-    let hash = auth
-        .heavy(move || hash_password(&password))
-        .await?
-        .map_err(|_| AuthError::Internal)?;
-
-    let id = sqlx::query(
-        "INSERT INTO users (username, display_name, password_hash, last_login_at)
-         VALUES (?, ?, ?, NOW(3))",
-    )
-    .bind(&username)
-    .bind(&display_name)
-    .bind(&hash)
-    .execute(&auth.db)
-    .await
-    .map_err(|e| match &e {
-        sqlx::Error::Database(d) if d.is_unique_violation() => AuthError::UsernameTaken,
-        _ => AuthError::Database(e),
-    })?
-    .last_insert_id();
-
-    let set_cookie = auth.start_session(id, &client).await?;
-    tracing::info!(%username, "registered");
-    let user = AuthUser { id, username, display_name };
-    Ok((
-        StatusCode::CREATED,
-        [(header::SET_COOKIE, set_cookie)],
-        Json(user.json()),
-    )
-        .into_response())
+    let hash = auth.hash(body.password).await?;
+    sqlx::query("INSERT INTO users (email, display_name, password_hash) VALUES (?, ?, ?)")
+        .bind(&email)
+        .bind(&display_name)
+        .bind(&hash)
+        .execute(&auth.db)
+        .await
+        .map_err(AuthError::or_email_taken)?;
+    tracing::info!(%email, "registered, waiting for approval");
+    Ok((StatusCode::CREATED, Json(json!({ "pending": true }))).into_response())
 }
 
 #[derive(Deserialize)]
 pub struct LoginBody {
-    username: String,
+    email: String,
     password: String,
 }
 
@@ -332,32 +442,32 @@ pub async fn login(
     client: Client,
     Json(body): Json<LoginBody>,
 ) -> Result<Response, AuthError> {
-    let username = body.username.trim().to_string();
-    if !valid_username(&username) || body.password.chars().count() > 128 {
+    let email = clean_email(&body.email).ok_or(AuthError::WrongCredentials)?;
+    if body.password.chars().count() > 128 {
         return Err(AuthError::WrongCredentials);
     }
     let auth = &state.auth;
 
     // Record the attempt as failed before checking anything, so parallel guesses all
     // count towards the limit. It is marked successful below.
-    let attempt = sqlx::query("INSERT INTO login_attempts (username, ip, success) VALUES (?, ?, 0)")
-        .bind(&username)
+    let attempt = sqlx::query("INSERT INTO login_attempts (email, ip, success) VALUES (?, ?, 0)")
+        .bind(&email)
         .bind(client.ip_bytes())
         .execute(&auth.db)
         .await?
         .last_insert_id();
-    let (by_name, by_ip): (i64, i64) = sqlx::query_as(
+    let (by_email, by_ip): (i64, i64) = sqlx::query_as(
         "SELECT
            (SELECT COUNT(*) FROM login_attempts
-             WHERE username = ? AND success = 0 AND created_at > NOW(3) - INTERVAL 15 MINUTE),
+             WHERE email = ? AND success = 0 AND created_at > NOW(3) - INTERVAL 15 MINUTE),
            (SELECT COUNT(*) FROM login_attempts
              WHERE ip = ? AND success = 0 AND created_at > NOW(3) - INTERVAL 15 MINUTE)",
     )
-    .bind(&username)
+    .bind(&email)
     .bind(client.ip_bytes())
     .fetch_one(&auth.db)
     .await?;
-    if by_name > MAX_FAILS_PER_USERNAME || by_ip > MAX_FAILS_PER_IP {
+    if by_email > MAX_FAILS_PER_EMAIL || by_ip > MAX_FAILS_PER_IP {
         // Refused attempts don't count, otherwise retrying would extend the wait forever.
         sqlx::query("DELETE FROM login_attempts WHERE id = ?")
             .bind(attempt)
@@ -367,21 +477,21 @@ pub async fn login(
     }
 
     // password_hash has a binary collation, so it is read as bytes.
-    let row: Option<(u64, String, String, Vec<u8>, bool)> = sqlx::query_as(
-        "SELECT id, username, display_name, password_hash, is_disabled
-         FROM users WHERE username = ?",
+    let row: Option<(u64, String, Vec<u8>, bool, bool, bool)> = sqlx::query_as(
+        "SELECT id, display_name, password_hash, is_admin, is_disabled, approved_at IS NOT NULL
+         FROM users WHERE email = ?",
     )
-    .bind(&username)
+    .bind(&email)
     .fetch_optional(&auth.db)
     .await?;
     let stored = match &row {
-        Some(r) => String::from_utf8_lossy(&r.3).into_owned(),
+        Some(r) => String::from_utf8_lossy(&r.2).into_owned(),
         None => auth.dummy_hash.clone(),
     };
     let password = body.password;
     let matches = auth.heavy(move || verify_password(&password, &stored)).await?;
 
-    let Some((id, username, display_name, _, disabled)) = row.filter(|_| matches) else {
+    let Some((id, display_name, _, is_admin, disabled, approved)) = row.filter(|_| matches) else {
         return Err(AuthError::WrongCredentials);
     };
     sqlx::query("UPDATE login_attempts SET success = 1 WHERE id = ?")
@@ -391,6 +501,9 @@ pub async fn login(
     if disabled {
         return Err(AuthError::Disabled);
     }
+    if !approved {
+        return Err(AuthError::NotApproved);
+    }
     // Keep updated_at for real profile changes.
     sqlx::query("UPDATE users SET last_login_at = NOW(3), updated_at = updated_at WHERE id = ?")
         .bind(id)
@@ -398,9 +511,90 @@ pub async fn login(
         .await?;
 
     let set_cookie = auth.start_session(id, &client).await?;
-    tracing::info!(%username, "logged in");
-    let user = AuthUser { id, username, display_name };
+    tracing::info!(%email, "logged in");
+    let user = AuthUser { id, email, display_name, is_admin };
     Ok(([(header::SET_COOKIE, set_cookie)], Json(user.json())).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct ForgotBody {
+    email: String,
+}
+
+/// POST /api/auth/forgot - email a password reset link.
+///
+/// The answer is the same whether or not the account exists. The work happens afterwards,
+/// so the response time doesn't tell either.
+pub async fn forgot(
+    State(state): State<Shared>,
+    Json(body): Json<ForgotBody>,
+) -> Result<StatusCode, AuthError> {
+    let email = clean_email(&body.email).ok_or(BAD_EMAIL)?;
+    if state.auth.mailer.is_none() {
+        return Err(AuthError::EmailOff);
+    }
+    tokio::spawn(async move {
+        if let Err(e) = state.auth.send_reset(&email).await {
+            tracing::error!("password reset email not sent: {e:#}");
+        }
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+pub struct ResetBody {
+    token: String,
+    password: String,
+}
+
+/// POST /api/auth/reset - set a new password with the token from the emailed link.
+pub async fn reset(
+    State(state): State<Shared>,
+    Json(body): Json<ResetBody>,
+) -> Result<StatusCode, AuthError> {
+    check_password_length(&body.password)?;
+    let auth = &state.auth;
+    let token = hash_token(&body.token);
+
+    // Check the token before hashing, so made-up tokens stay cheap.
+    let valid: Option<(u64,)> = sqlx::query_as(
+        "SELECT user_id FROM password_resets WHERE token_hash = ? AND expires_at > NOW(3)",
+    )
+    .bind(&token[..])
+    .fetch_optional(&auth.db)
+    .await?;
+    let (user_id,) = valid.ok_or(AuthError::BadResetLink)?;
+    let hash = auth.hash(body.password).await?;
+
+    let mut tx = auth.db.begin().await?;
+    // Deleting the row is what uses up the link, so two requests can't both succeed.
+    let used = sqlx::query("DELETE FROM password_resets WHERE token_hash = ?")
+        .bind(&token[..])
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if used == 0 {
+        return Err(AuthError::BadResetLink);
+    }
+    for sql in [
+        "DELETE FROM password_resets WHERE user_id = ?",
+        // Log out every device, in case someone else knew the old password.
+        "UPDATE user_sessions SET revoked_at = NOW(3) WHERE user_id = ? AND revoked_at IS NULL",
+        "DELETE FROM login_attempts WHERE email = (SELECT email FROM users WHERE id = ?)",
+    ] {
+        sqlx::query(sql).bind(user_id).execute(&mut *tx).await?;
+    }
+    sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+        .bind(&hash)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    auth.forget_cached();
+    state.kick(Some(user_id), None, "Your password was changed. Please log in again.");
+    tracing::info!(user_id, "password reset");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// POST /api/auth/logout
@@ -434,11 +628,29 @@ pub async fn me(user: AuthUser) -> Json<serde_json::Value> {
 
 // ---------------------------------------------------------------- helpers
 
-fn valid_username(name: &str) -> bool {
-    (3..=32).contains(&name.len())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+/// Trimmed and lowercased, or None if it isn't an email address. ASCII only: the database
+/// treats "é" and "e" as equal, which must not make two people's addresses match.
+pub fn clean_email(email: &str) -> Option<String> {
+    let email = email.trim().to_ascii_lowercase();
+    let ok = email.len() <= 254
+        && email.bytes().all(|b| b.is_ascii_graphic())
+        && email.parse::<lettre::Address>().is_ok();
+    ok.then_some(email)
+}
+
+fn check_password_length(password: &str) -> Result<(), AuthError> {
+    if (8..=128).contains(&password.chars().count()) {
+        Ok(())
+    } else {
+        Err(AuthError::BadInput("Password must be 8-128 characters"))
+    }
+}
+
+/// 256 random bits as hex.
+fn new_token() -> String {
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    raw.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn hash_password(password: &str) -> Result<String, argon2::password_hash::Error> {
@@ -489,12 +701,11 @@ mod tests {
     }
 
     #[test]
-    fn usernames() {
-        for ok in ["bob", "a.b-c_9", &"x".repeat(32)] {
-            assert!(valid_username(ok), "{ok}");
-        }
-        for bad in ["ab", "has space", "emoji😀", "<b>x</b>", &"x".repeat(33)] {
-            assert!(!valid_username(bad), "{bad}");
+    fn emails() {
+        assert_eq!(clean_email(" Bob.X+1@Example.com ").as_deref(), Some("bob.x+1@example.com"));
+        let long = format!("{}@example.com", "x".repeat(250));
+        for bad in ["", "bob", "bob@", "a b@example.com", "bob@example.com\r\nBcc: x@y.z", "josé@example.com", &long] {
+            assert_eq!(clean_email(bad), None, "{bad}");
         }
     }
 

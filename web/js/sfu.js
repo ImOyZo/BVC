@@ -32,7 +32,7 @@ export class SfuClient {
    * @param {string} opts.apiBase   e.g. "" (same origin) or "https://call.example.com"
    * @param {RTCIceServer[]} opts.iceServers
    * @param {(track: MediaStreamTrack, mid: string) => void} opts.onTrack
-   * @param {string} [opts.room]    room name, so everyone in a room lands on the same SFU
+   * @param {number} opts.room       room id, so everyone in a room lands on the same SFU
    */
   constructor({ apiBase, iceServers, onTrack, room }) {
     this.apiBase = apiBase;
@@ -51,11 +51,12 @@ export class SfuClient {
     return run;
   }
 
-  async _api(method, path, body) {
+  async _api(method, path, body, timeout = 15000) {
     const res = await fetch(`${this.apiBase}/api${path}`, {
       method,
       headers: body ? { "Content-Type": "application/json" } : {},
       body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(timeout), // a dropped network can leave requests hanging
     });
     const json = await res.json().catch(() => ({}));
     if (!res.ok || json.errorCode) {
@@ -65,16 +66,15 @@ export class SfuClient {
   }
 
   async connect() {
-    const query = this.room ? `?room=${encodeURIComponent(this.room)}` : "";
-    const { sessionId } = await this._api("POST", `/sessions/new${query}`);
+    const { sessionId } = await this._api("POST", `/sessions/new?room=${this.room}`, undefined, 8000);
     this.sessionId = sessionId;
     return sessionId;
   }
 
-  /** Resolve once ICE is connected (or after timeoutMs). */
+  /** Resolve once ICE is connected, has failed, or after timeoutMs. */
   waitForConnected(timeoutMs = 8000) {
     const pc = this.pc;
-    const ok = () => ["connected", "completed"].includes(pc.iceConnectionState);
+    const ok = () => ["connected", "completed", "failed"].includes(pc.iceConnectionState);
     if (ok()) return Promise.resolve();
     return new Promise((resolve) => {
       const done = () => {
