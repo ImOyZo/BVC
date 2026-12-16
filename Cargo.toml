@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["server"]
-# The desktop app will be added here later as another member (e.g. "desktop").
+# desktop/ has its own workspace, so building the server doesn't pull in Tauri.
 
 [workspace.package]
 edition = "2021"

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The BVC window needs no native commands: the web client talks to its own server only.",
+  "windows": ["main"],
+  "permissions": []
+}

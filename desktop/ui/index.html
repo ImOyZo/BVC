@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>BVC</title>
+  <style>
+    body {
+      display: grid; place-content: center; min-height: 100vh; margin: 0; font-family: system-ui, sans-serif;
+      background: #0b0d12; color: #eef0f6; color-scheme: dark;
+    }
+    form { display: grid; gap: 14px; width: min(400px, 100vw - 40px); }
+    h1, p { margin: 0; }
+    p { min-height: 1.3em; font-size: 14px; color: #98a0b4; }
+    input, button { min-height: 46px; padding: 0 14px; border-radius: 10px; font: inherit; }
+    input { color: inherit; background: #181c26; border: 1px solid #2a3040; }
+    button { border: 0; font-weight: 600; color: #fff; background: #4f5ef0; cursor: pointer; }
+    button:disabled { opacity: .6; }
+    #error { color: #ff7a86; }
+  </style>
+</head>
+<body>
+  <form id="form">
+    <h1>BVC</h1>
+    <p id="hint">Enter the address of your BVC server. This computer remembers it.</p>
+    <input id="address" required placeholder="https://call.example.com" aria-label="Server address" spellcheck="false" />
+    <button id="connect">Connect</button>
+    <p id="error" role="alert"></p>
+  </form>
+  <script>
+    const [form, hint, address, button, error] =
+      ["form", "hint", "address", "connect", "error"].map((id) => document.getElementById(id));
+
+    function parse(text) {
+      const url = new URL(/^https?:/.test(text) ? text : `https://${text}`);
+      const local = ["localhost", "127.0.0.1"].includes(url.hostname);
+      if (url.protocol !== "https:" && !local) {
+        throw new Error("Use an https:// address. The camera and microphone don't work without it.");
+      }
+      return url;
+    }
+
+    async function connect() {
+      error.textContent = "";
+      button.disabled = true;
+      try {
+        const url = parse(address.value.trim());
+        await fetch(url.origin, { mode: "no-cors", signal: AbortSignal.timeout(10000) })
+          .catch(() => { throw new Error(`Could not reach ${url.host}. Check the address and your connection.`); });
+        localStorage.server = url.origin;
+        location.replace(url.origin);
+      } catch (e) {
+        error.textContent = e instanceof TypeError ? "That is not a web address." : e.message;
+        button.disabled = false;
+      }
+    }
+
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      connect();
+    };
+
+    // Wait a moment before opening the remembered server, so it can still be changed.
+    if (localStorage.server) {
+      const text = hint.textContent;
+      address.value = localStorage.server;
+      hint.textContent = "Connecting… Click the address to change it.";
+      const timer = setTimeout(connect, 1500);
+      address.onfocus = () => {
+        clearTimeout(timer);
+        hint.textContent = text;
+      };
+    }
+  </script>
+</body>
+</html>
