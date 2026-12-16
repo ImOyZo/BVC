@@ -1,6 +1,6 @@
 // Small helpers shared by the pages: backend requests, toasts, dialogs.
 
-// The desktop app can set this before loading to point at a hosted backend.
+// Empty means the server this page came from. Set it before loading to use another one.
 export const API_BASE = window.CALLAPP_API_BASE ?? "";
 
 export const $ = (id) => document.getElementById(id);
@@ -41,6 +41,19 @@ export function h(tag, props = {}, ...children) {
   el.append(...children.filter((c) => c != null && c !== false));
   return el;
 }
+
+/** The same name always gets the same colour. */
+export function colorFor(name) {
+  let hue = 0;
+  for (const c of name) hue = (hue * 31 + c.charCodeAt(0)) % 360;
+  return `hsl(${hue} 55% 45%)`;
+}
+
+export const initial = (name) => (name.trim()[0] || "?").toUpperCase();
+
+/** Small round picture: the first letter of a name on its colour. */
+export const avatar = (name) =>
+  h("span", { className: "mini-avatar", ariaHidden: "true", style: `background: ${colorFor(name)}` }, initial(name));
 
 /**
  * Ask for confirmation, or for a text when `input` is given.

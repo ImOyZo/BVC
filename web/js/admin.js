@@ -1,7 +1,7 @@
 // Admin panel: approve accounts, manage them, create rooms and choose who can join them.
 // The server checks admin rights on every request; hiding the panel is only for looks.
 
-import { $, api, ask, h, toast } from "./api.js";
+import { $, api, ask, avatar, h, toast } from "./api.js";
 
 let data = { users: [], rooms: [] };
 let myId = null;
@@ -42,16 +42,21 @@ function render() {
   $("admin-rooms").replaceChildren(
     ...(data.rooms.length ? data.rooms.map(roomBox) : [h("p", { className: "muted" }, "No rooms yet. Add the first one above.")]));
   $("admin-users").replaceChildren(...accounts.map(accountRow));
+  $("count-waiting").textContent = waiting.length;
+  $("count-rooms").textContent = data.rooms.length;
+  $("count-users").textContent = accounts.length;
 }
 
 function person(u, details) {
   return h("div", { className: "person" },
-    h("div", {}, h("strong", {}, u.displayName),
-      u.isAdmin && h("span", { className: "tag" }, "Admin"),
-      u.disabled && h("span", { className: "tag off" }, "Disabled"),
-      u.id === myId && h("span", { className: "muted" }, " (you)")),
-    h("div", { className: "muted" }, u.email ?? `No email yet (old username: ${u.username})`),
-    h("div", { className: "muted small" }, details));
+    avatar(u.displayName),
+    h("div", {},
+      h("div", {}, h("strong", {}, u.displayName),
+        u.isAdmin && h("span", { className: "tag" }, "Admin"),
+        u.disabled && h("span", { className: "tag off" }, "Disabled"),
+        u.id === myId && h("span", { className: "muted" }, " (you)")),
+      h("div", { className: "muted" }, u.email ?? `No email yet (old username: ${u.username})`),
+      h("div", { className: "muted small" }, details)));
 }
 
 function waitingRow(u) {

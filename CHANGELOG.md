@@ -3,6 +3,27 @@
 Changes to BVC, newest first. There are no release tags yet (the version is still 0.1.0), so
 entries are grouped by date, with the commit each change came in.
 
+## Unreleased
+
+New design, Windows and Android apps
+
+### Added
+
+- Windows app (`desktop/`) and Android app (`mobile/`). Both open your BVC server in their own window.
+- GitHub workflow that builds both apps and publishes them when you push a version tag.
+- Light and dark theme. It follows the system until you pick one in the lobby or admin panel.
+- Time in the call, shown at the top of the call.
+- Button to show the password while typing it.
+
+### Changed
+
+- New design for every page, with layouts for phones, tablets and desktops.
+- Room boxes show the people in the call as small avatars, and the admin panel shows avatars and counts.
+- The screen share button is hidden where the browser can't share the screen, like on phones.
+- The browser asks for the microphone and camera one after the other instead of both at once. The
+  Android app needs this.
+- Animations are off for people who turned them off in their system.
+
 ## 2026-12-16
 
 Email accounts, admin panel and rooms (`e09b6dd`)

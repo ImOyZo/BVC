@@ -2,18 +2,45 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0d12" />
+  <meta name="description" content="Private voice and video calls with screen sharing." />
   <title>BVC — voice & video calls</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%236c7bff'/%3E%3Crect x='6.5' y='10' width='12' height='12' rx='3' fill='%23fff'/%3E%3Cpath d='M21 14.2l5-2.9v9.4l-5-2.9z' fill='%23fff'/%3E%3C/svg%3E" />
+  <link rel="preload" href="/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="/css/style.css" />
+  <script>
+    // Here and not in app.js, so the page doesn't flash in the wrong theme first.
+    document.documentElement.dataset.theme =
+      localStorage.theme ?? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+  </script>
 </head>
 <body>
+  <svg class="hidden">
+    <symbol id="logo" viewBox="0 0 32 32">
+      <rect width="32" height="32" rx="9" fill="currentColor" />
+      <rect x="6.5" y="10" width="12" height="12" rx="3" fill="#fff" />
+      <path d="M21 14.2l5-2.9v9.4l-5-2.9z" fill="#fff" />
+    </symbol>
+  </svg>
+
   <!-- ============ Log in / register / reset password ============ -->
   <main id="auth" class="screen hidden">
+    <aside class="auth-aside" aria-hidden="true">
+      <div class="brand"><svg class="logo" aria-hidden="true"><use href="#logo" /></svg><span>BVC</span></div>
+      <p class="tagline">Calls with your own people, on your own infrastructure.</p>
+      <ul class="points">
+        <li>Voice, video and screen sharing</li>
+        <li>Rooms only for the people you add</li>
+        <li>Reconnects by itself when the network drops</li>
+      </ul>
+    </aside>
     <form id="auth-form" class="join-form auth-card">
-      <h1>BVC</h1>
+      <div class="brand"><svg class="logo" aria-hidden="true"><use href="#logo" /></svg><span>BVC</span></div>
+      <h1 id="auth-title"></h1>
       <p id="auth-intro" class="muted"></p>
       <label id="auth-email-row">Email
-        <input id="auth-email" name="email" type="email" maxlength="254" required
+        <input id="auth-email" name="email" type="email" maxlength="254" required inputmode="email"
                autocomplete="username" autocapitalize="none" spellcheck="false" />
       </label>
       <label id="auth-display-row">Display name
@@ -21,7 +48,10 @@
                placeholder="Shown to others in calls" />
       </label>
       <label id="auth-password-row"><span id="auth-password-label">Password</span>
-        <input id="auth-password" name="password" type="password" maxlength="128" required />
+        <span class="password">
+          <input id="auth-password" name="password" type="password" maxlength="128" required />
+          <button id="show-password" type="button"></button>
+        </span>
       </label>
       <button id="auth-submit" class="primary" type="submit"></button>
       <p id="auth-error" class="error" role="alert"></p>
@@ -35,22 +65,27 @@
   <!-- ============ Lobby ============ -->
   <main id="lobby" class="screen page hidden">
     <header class="page-header">
-      <h1>BVC</h1>
+      <h1 class="brand"><svg class="logo" aria-hidden="true"><use href="#logo" /></svg><span>BVC</span></h1>
       <div class="row">
-        <span class="muted">Logged in as <strong id="me-name"></strong></span>
+        <span id="me" class="user-chip"></span>
+        <button class="ghost theme-toggle" type="button" title="Switch light or dark theme" aria-label="Switch light or dark theme"></button>
         <button id="open-admin" class="ghost hidden" type="button">Admin panel</button>
         <button id="logout" class="ghost" type="button">Log out</button>
       </div>
     </header>
     <div class="lobby-body">
-      <div class="preview">
-        <video id="preview-video" autoplay playsinline muted></video>
-        <div id="preview-off" class="preview-off hidden">Camera is off</div>
-        <div class="preview-controls">
-          <button id="preview-mic" class="ctl" title="Toggle microphone"></button>
-          <button id="preview-cam" class="ctl" title="Toggle camera"></button>
+      <section>
+        <h2 id="greeting" class="greeting"></h2>
+        <p class="muted small">Check your camera and microphone, then pick a room.</p>
+        <div class="preview">
+          <video id="preview-video" autoplay playsinline muted></video>
+          <div id="preview-off" class="preview-off hidden">Camera is off</div>
+          <div class="preview-controls">
+            <button id="preview-mic" class="ctl" title="Toggle microphone" aria-label="Toggle microphone"></button>
+            <button id="preview-cam" class="ctl" title="Toggle camera" aria-label="Toggle camera"></button>
+          </div>
         </div>
-      </div>
+      </section>
       <section>
         <h2>Your rooms</h2>
         <p id="lobby-error" class="error" role="alert"></p>
@@ -62,19 +97,20 @@
   <!-- ============ Admin panel ============ -->
   <main id="admin" class="screen page hidden">
     <header class="page-header">
-      <h1>Admin panel</h1>
+      <h1 class="brand"><svg class="logo" aria-hidden="true"><use href="#logo" /></svg><span>Admin panel</span></h1>
       <div class="row">
+        <button class="ghost theme-toggle" type="button" title="Switch light or dark theme" aria-label="Switch light or dark theme"></button>
         <button id="admin-refresh" class="ghost" type="button">Refresh</button>
         <button id="close-admin" class="ghost" type="button">Back to rooms</button>
       </div>
     </header>
     <div class="admin-body">
       <section>
-        <h2>Waiting for approval</h2>
+        <div class="row"><h2>Waiting for approval</h2><span id="count-waiting" class="count"></span></div>
         <div id="admin-waiting" class="admin-list"></div>
       </section>
       <section>
-        <h2>Rooms</h2>
+        <div class="row"><h2>Rooms</h2><span id="count-rooms" class="count"></span></div>
         <form id="room-form" class="join-form row" autocomplete="off">
           <input id="new-room" maxlength="64" required placeholder="New room name" aria-label="New room name" />
           <button class="primary compact" type="submit">Add room</button>
@@ -82,7 +118,7 @@
         <div id="admin-rooms" class="admin-rooms"></div>
       </section>
       <section>
-        <h2>Accounts</h2>
+        <div class="row"><h2>Accounts</h2><span id="count-users" class="count"></span></div>
         <div id="admin-users" class="admin-list"></div>
       </section>
     </div>
@@ -91,38 +127,39 @@
   <!-- ============ Call ============ -->
   <main id="call" class="screen hidden">
     <header class="call-header">
-      <div class="room-title"><span class="dot"></span><span id="room-name"></span></div>
+      <div class="room-title"><span id="room-name"></span></div>
       <div class="header-right">
-        <span id="people-count" class="muted"></span>
-        <button id="copy-link" class="ghost">Copy room link</button>
+        <span id="call-timer" class="pill" title="Time in this call"></span>
+        <span id="people-count" class="pill"></span>
+        <button id="copy-link" class="ghost" title="Copy room link" aria-label="Copy room link"><span class="label">Copy room link</span></button>
       </div>
     </header>
 
-    <div id="reconnecting" class="reconnecting hidden" role="status">Connection lost. Reconnecting…</div>
+    <div id="reconnecting" class="hidden" role="status">Connection lost. Reconnecting…</div>
 
     <section class="call-body">
       <div id="stage" class="stage">
         <div id="spotlight" class="spotlight"></div>
         <div id="grid" class="grid"></div>
       </div>
-      <aside id="chat" class="chat hidden">
-        <div class="chat-head">Chat <button id="chat-close" class="ghost small">✕</button></div>
-        <div id="chat-log" class="chat-log"></div>
+      <aside id="chat" class="chat hidden" aria-label="Chat">
+        <div class="chat-head">Chat <button id="chat-close" class="ghost small" aria-label="Close chat"></button></div>
+        <div id="chat-log" class="chat-log" role="log" aria-live="polite"></div>
         <form id="chat-form" class="chat-form" autocomplete="off">
-          <input id="chat-input" maxlength="2000" placeholder="Send a message…" />
+          <input id="chat-input" maxlength="2000" placeholder="Send a message…" aria-label="Message" enterkeyhint="send" />
         </form>
       </aside>
     </section>
 
-    <footer class="controls">
+    <footer class="controls" role="toolbar" aria-label="Call controls">
       <div class="ctl-group split">
         <div id="mic-menu" class="ctl-menu hidden"></div>
-        <button id="btn-mic" class="ctl" title="Mute / unmute (M)"></button>
+        <button id="btn-mic" class="ctl" title="Mute / unmute (M)" aria-label="Mute or unmute microphone"></button>
         <button id="btn-mic-menu" class="ctl arrow" title="Choose microphone" aria-label="Choose microphone" aria-expanded="false"></button>
       </div>
       <div class="ctl-group split">
         <div id="cam-menu" class="ctl-menu hidden"></div>
-        <button id="btn-cam" class="ctl" title="Camera on / off (V)"></button>
+        <button id="btn-cam" class="ctl" title="Camera on / off (V)" aria-label="Turn camera on or off"></button>
         <button id="btn-cam-menu" class="ctl arrow" title="Choose camera" aria-label="Choose camera" aria-expanded="false"></button>
       </div>
       <div class="ctl-group">
@@ -131,14 +168,14 @@
           <button type="button" data-mode="light"><strong>Game, slower internet</strong><span>Smooth: 720p, 60 fps, up to 4 Mbps</span></button>
           <button type="button" data-mode="text"><strong>Text or apps</strong><span>Sharp: up to 1440p, 30 fps, up to 5 Mbps</span></button>
         </div>
-        <button id="btn-screen" class="ctl" title="Share screen" aria-expanded="false"></button>
+        <button id="btn-screen" class="ctl" title="Share screen" aria-label="Share screen" aria-expanded="false"></button>
       </div>
-      <button id="btn-chat" class="ctl" title="Chat"><span id="chat-badge" class="badge hidden"></span></button>
-      <button id="btn-leave" class="ctl leave" title="Leave call"></button>
+      <button id="btn-chat" class="ctl" title="Chat" aria-label="Chat"><span id="chat-badge" class="badge hidden"></span></button>
+      <button id="btn-leave" class="ctl leave" title="Leave call" aria-label="Leave call"></button>
     </footer>
   </main>
 
-  <div id="toasts" class="toasts"></div>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
 
   <script type="module" src="/js/app.js"></script>
 </body>

@@ -1,0 +1,21 @@
+[package]
+name = "bvc-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "BVC desktop app: a window around the BVC web client"
+
+# Its own workspace, so building the server doesn't pull in Tauri.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

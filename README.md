@@ -39,6 +39,8 @@ Rust server only holds the secret SFU tokens and tells everyone in a room who is
   - Modes: game/video (1080p 60 fps, up to 8 Mbps), lighter (720p 60 fps, 4 Mbps), text (1440p 30 fps, 5 Mbps).
     Sent as H.264 so the graphics card can encode it. The SFU sends that bitrate to **each** viewer.
 - Speaking indicator, text chat with unread badge, join/leave notices
+- Light and dark theme, and a layout for phones, tablets and desktops
+- Windows and Android apps
 
 ## Setup
 
@@ -85,7 +87,7 @@ Rust server only holds the secret SFU tokens and tells everyone in a room who is
 ## Project layout
 
 ```
-Cargo.toml            workspace (desktop app will be added as another member)
+Cargo.toml            workspace of the server
 server/src/
   main.rs             router, static file serving, CORS
   config.rs           env config (database, own SFU, Cloudflare fallback, TURN)
@@ -105,7 +107,63 @@ web/
   js/admin.js         admin panel
   js/api.js           backend requests and small UI helpers
 server/migrations/    SQL to run in your database
+desktop/              Windows app (Tauri 2), with its own Cargo workspace
+mobile/               Android app (Capacitor 6)
+.github/workflows/    builds and releases both apps
 ```
+
+## Desktop and Android apps
+
+Both apps open your BVC server in their own window, so they need a server on `https://`. The web client
+isn't inside them: after you update the server, the apps show the new version too.
+
+### Release on GitHub
+
+Set up once, in the repository's **Settings → Secrets and variables → Actions**:
+
+1. Create the key that signs the Android app, and choose a password for it (`keytool` comes with Java):
+
+   ```shell
+   keytool -genkeypair -keystore bvc.jks -alias bvc -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=BVC"
+   base64 -w0 bvc.jks
+   ```
+
+   Keep `bvc.jks` and its password safe and out of git. Android only installs an update that is signed
+   with the same key.
+2. **Variables:** `BVC_SERVER_URL`, the address people open BVC at (`https://call.example.com`).
+3. **Secrets:** `ANDROID_KEYSTORE`, the output of the `base64` command, and `ANDROID_KEYSTORE_PASSWORD`.
+
+Then push a tag for each release. The version comes from the tag:
+
+```shell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The workflow builds `BVC_0.2.0_x64-setup.exe` and `BVC_0.2.0.apk` and puts them on the **Releases** page.
+To only try the build, use **Actions → Release → Run workflow** and download the files from the run.
+
+### Build on your computer
+
+```shell
+# Windows app, needs Rust and Node. The installer ends up in target/release/bundle/nsis/
+cd desktop
+npx @tauri-apps/cli@2 build
+
+# Android app, needs Node, JDK 17 and the Android SDK. Run it on an emulator or a phone
+cd mobile
+npm ci
+BVC_SERVER_URL=https://call.example.com npm run android:add
+cd android && ./gradlew installDebug
+```
+
+### Good to know
+
+- Windows app built without `BVC_SERVER_URL`: it asks for the address once. To change it, restart the
+  app and click the address while it says "Connecting…".
+- The installer isn't code-signed, so Windows SmartScreen warns the first time.
+- The Android app can watch a shared screen but not share its own. Android also cuts the microphone while
+  the app is in the background.
 
 ## Accounts
 
@@ -175,6 +233,6 @@ after a server restart everyone rejoins by themselves.
 - Speaker selection, simulcast
 - Making admin user can access admin panel without disconnecting/opening new tab
 - Test higher bit-rate limit
-- Desktop (Windows, Mac, Linux) and Mobile client
-- Better UI
+- Desktop app for macOS and Linux
+- Android: screen sharing, microphone in the background, own app icon
 - Store message and allow user to send message without joining the voice room

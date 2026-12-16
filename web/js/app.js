@@ -1,5 +1,5 @@
 import { openAdmin } from "./admin.js";
-import { $, API_BASE, api, h, toast } from "./api.js";
+import { $, API_BASE, api, avatar, colorFor, h, initial, toast } from "./api.js";
 import { SfuClient, setDegradation } from "./sfu.js";
 
 // ---------------------------------------------------------------- icons
@@ -16,16 +16,39 @@ const ICON = {
   screen: svg('<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>'),
   arrow: svg('<path d="M6 15l6-6 6 6"/>'),
   chat: svg('<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'),
+  link: svg('<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>'),
+  close: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
+  sun: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'),
+  moon: svg('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>'),
   leave: svg('<path d="M10.7 13.3a16 16 0 0 0 3.4 2.6l1.3-1.3a2 2 0 0 1 2.1-.4 12.8 12.8 0 0 0 2.8.7 2 2 0 0 1 1.7 2v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.4 19.4 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7 12.8 12.8 0 0 0 .7 2.8 2 2 0 0 1-.5 2.1L8.1 9.9"/><line x1="22" y1="2" x2="2" y2="22"/>'),
 };
 
-// ---------------------------------------------------------------- helpers
-function colorFor(name) {
-  let h = 0;
-  for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360;
-  return `hsl(${h} 55% 45%)`;
+// ---------------------------------------------------------------- theme
+function setTheme(theme) {
+  const root = document.documentElement;
+  root.dataset.theme = theme;
+  // The browser's own bars on phones.
+  document.querySelector('meta[name="theme-color"]').content = getComputedStyle(root).getPropertyValue("--bg");
+  for (const b of document.querySelectorAll(".theme-toggle")) {
+    b.innerHTML = theme === "light" ? ICON.moon : ICON.sun; // what a click switches to
+  }
 }
 
+/** Follow the system until someone picks a theme. index.html has set the first one already. */
+function initTheme() {
+  const light = matchMedia("(prefers-color-scheme: light)");
+  const current = () => document.documentElement.dataset.theme;
+  setTheme(current());
+  light.onchange = () => { if (!localStorage.theme) setTheme(light.matches ? "light" : "dark"); };
+  for (const b of document.querySelectorAll(".theme-toggle")) {
+    b.onclick = () => {
+      localStorage.theme = current() === "light" ? "dark" : "light";
+      setTheme(localStorage.theme);
+    };
+  }
+}
+
+// ---------------------------------------------------------------- devices
 const AUDIO_CONSTRAINTS = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
 const VIDEO_CONSTRAINTS = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
 
@@ -60,6 +83,7 @@ let selfTile = null;
 function renderToggle(btn, on, onIcon, offIcon) {
   btn.innerHTML = on ? onIcon : offIcon;
   btn.classList.toggle("off", !on);
+  btn.setAttribute("aria-pressed", String(!on)); // pressed means muted or off
 }
 
 function renderMediaButtons() {
@@ -257,9 +281,9 @@ function createTile(name, { self = false, screen = false } = {}) {
     <div class="avatar"><span></span></div>
     <div class="name"><span class="mic"></span><span class="label"></span></div>`;
   const video = el.querySelector("video");
-  const avatar = el.querySelector(".avatar span");
-  avatar.textContent = (name.trim()[0] || "?").toUpperCase();
-  avatar.style.background = colorFor(name);
+  const letter = el.querySelector(".avatar span");
+  letter.textContent = initial(name);
+  letter.style.background = colorFor(name);
   el.querySelector(".label").textContent = screen ? `${name}'s screen` : self ? `${name} (you)` : name;
   const micEl = el.querySelector(".mic");
   (screen ? $("spotlight") : $("grid")).append(el);
@@ -277,6 +301,7 @@ function updateLayout() {
   const n = $("grid").children.length;
   const cols = n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : 4;
   $("grid").style.setProperty("--cols", cols);
+  $("grid").style.setProperty("--cols-sm", n <= 1 ? 1 : 2); // phones: 2 columns at most, the grid scrolls
   $("stage").classList.toggle("has-spotlight", $("spotlight").children.length > 0);
   $("people-count").textContent = `${peers.size + 1} in call`;
 }
@@ -410,10 +435,23 @@ function onOnline() {
   setTimeout(() => { if (lastHeard < asked) reconnect(); }, 4000);
 }
 
+/** Show how long you have been in the call. Keeps counting through a reconnect. */
+function startTimer() {
+  const started = Date.now();
+  const tick = () => {
+    const s = Math.floor((Date.now() - started) / 1000);
+    const parts = [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60].map((n) => String(n).padStart(2, "0"));
+    $("call-timer").textContent = (parts[0] === "00" ? parts.slice(1) : parts).join(":");
+  };
+  tick();
+  setInterval(tick, 1000);
+}
+
 function showCall(name) {
   $("lobby").classList.add("hidden");
   $("call").classList.remove("hidden");
   $("room-name").textContent = name;
+  startTimer();
   speaking.start();
   sounds.join();
   selfTile = createTile(myName, { self: true });
@@ -742,10 +780,6 @@ const closeMenus = () => toggleMenu("screen-menu", false);
 
 function onScreenButton() {
   if (screenShare) return stopScreen();
-  if (!navigator.mediaDevices.getDisplayMedia) {
-    toast("Screen sharing is not supported in this browser", true);
-    return;
-  }
   toggleMenu("screen-menu");
 }
 
@@ -886,15 +920,16 @@ let authMode = "login";
 let resetToken = null; // from an emailed link
 
 const AUTH_MODES = {
-  login: { intro: "Log in to join your rooms.", submit: "Log in", other: "register", switch: "Create an account" },
-  register: { intro: "Create an account. An admin approves it before you can log in.", submit: "Create account", other: "login", switch: "Back to log in" },
-  forgot: { intro: "Enter your email to get a link for a new password.", submit: "Send link", other: "login", switch: "Back to log in" },
-  reset: { intro: "Choose a new password.", submit: "Save password", other: "login", switch: "Back to log in" },
+  login: { title: "Welcome back", intro: "Log in to join your rooms.", submit: "Log in", other: "register", switch: "Create an account" },
+  register: { title: "Create an account", intro: "An admin approves it before you can log in.", submit: "Create account", other: "login", switch: "Back to log in" },
+  forgot: { title: "Forgot your password?", intro: "Enter your email to get a link for a new password.", submit: "Send link", other: "login", switch: "Back to log in" },
+  reset: { title: "Choose a new password", intro: "You will be logged out on every device.", submit: "Save password", other: "login", switch: "Back to log in" },
 };
 
 function setMode(next) {
   authMode = next;
   const m = AUTH_MODES[authMode];
+  $("auth-title").textContent = m.title;
   $("auth-intro").textContent = m.intro;
   $("auth-submit").textContent = m.submit;
   $("auth-switch").textContent = m.switch;
@@ -915,8 +950,15 @@ function setMode(next) {
   $("auth-password").placeholder = choosing ? "At least 8 characters" : "";
   $("auth-password").minLength = choosing ? 8 : 0;
   $("auth-password").value = "";
+  showPassword(false);
   $("auth-error").textContent = $("auth-notice").textContent = "";
   (authMode === "reset" ? $("auth-password") : $("auth-email")).focus();
+}
+
+function showPassword(show) {
+  $("auth-password").type = show ? "text" : "password";
+  $("show-password").textContent = show ? "Hide" : "Show";
+  $("show-password").ariaLabel = show ? "Hide password" : "Show password";
 }
 
 /** Each returns the mode to show next and a message for it, or nothing when logged in. */
@@ -951,6 +993,7 @@ function showAuth(message = "", next = "login") {
 }
 
 function initAuth() {
+  $("show-password").onclick = () => showPassword($("auth-password").type === "password");
   $("auth-switch").onclick = () => setMode(AUTH_MODES[authMode].other);
   $("auth-forgot").onclick = () => setMode("forgot");
   $("auth-form").onsubmit = async (e) => {
@@ -985,9 +1028,17 @@ let shownRooms = null; // what is on screen, as JSON
 let linkedRoom = Number(location.pathname.match(/^\/room\/(\d+)/)?.[1]) || null; // from a room link
 let joining = false;
 
+function greeting(name) {
+  const hour = new Date().getHours();
+  const time = hour < 12 ? "morning" : hour < 18 ? "afternoon" : "evening";
+  return `Good ${time}, ${name.trim().split(/\s+/)[0]}`;
+}
+
 function showLobby(user) {
   me = user;
-  $("me-name").textContent = user.displayName;
+  $("me").replaceChildren(avatar(user.displayName), h("strong", {}, user.displayName));
+  $("greeting").textContent = greeting(user.displayName);
+  $("rooms").replaceChildren(...[1, 2, 3].map(() => h("div", { className: "skeleton" }))); // until they load
   $("open-admin").classList.toggle("hidden", !user.isAdmin);
   $("auth").classList.add("hidden");
   $("lobby").classList.remove("hidden");
@@ -1016,19 +1067,29 @@ async function loadRooms() {
   if (json === shownRooms || joining) return; // redrawing would interrupt a click
   shownRooms = json;
   $("rooms").replaceChildren(...(rooms.length ? rooms.map(roomBox) : [
-    h("p", { className: "muted" }, me.isAdmin
-      ? "There are no rooms yet. Add one in the admin panel."
-      : "You haven't been added to a room yet. Ask an admin."),
+    h("div", { className: "empty-state" },
+      h("strong", {}, "No rooms yet"),
+      h("span", {}, me.isAdmin ? "Add one in the admin panel." : "You haven't been added to a room yet. Ask an admin.")),
   ]));
 }
 
 function roomBox(room) {
-  const n = room.people.length;
+  const { people } = room;
+  const n = people.length;
   return h("button", {
     type: "button",
     className: "room-box" + (n ? " live" : "") + (room.id === linkedRoom ? " linked" : ""),
     onclick: () => enterFromLobby(room),
-  }, h("strong", {}, room.name), h("span", {}, n ? `${n} in call: ${room.people.join(", ")}` : "Nobody here yet"));
+  },
+    h("div", { className: "room-top" },
+      h("strong", {}, room.name),
+      h("span", { className: "status" }, n ? `${n} in call` : "Empty")),
+    h("div", { className: "room-people" },
+      n > 0 && h("div", { className: "stack" },
+        ...people.slice(0, 4).map(avatar),
+        n > 4 && h("span", { className: "mini-avatar more" }, `+${n - 4}`)),
+      h("span", {}, n ? people.join(", ") : "Nobody here yet")),
+    h("span", { className: "room-cta" }, "Join"));
 }
 
 async function enterFromLobby(room) {
@@ -1068,9 +1129,14 @@ async function start() {
 
 // ---------------------------------------------------------------- wiring
 function initLobby() {
+  initTheme();
   $("btn-screen").innerHTML = ICON.screen;
+  // Phones can't share their screen from a web page.
+  if (!navigator.mediaDevices?.getDisplayMedia) $("btn-screen").parentElement.classList.add("hidden");
   $("btn-chat").insertAdjacentHTML("afterbegin", ICON.chat);
   $("btn-leave").innerHTML = ICON.leave;
+  $("copy-link").insertAdjacentHTML("afterbegin", ICON.link);
+  $("chat-close").innerHTML = ICON.close;
 
   setInterval(() => {
     if (!document.hidden && !$("lobby").classList.contains("hidden")) loadRooms();
@@ -1146,11 +1212,10 @@ function initLobby() {
 }
 
 async function initMedia() {
-  // Ask for both devices up front; whatever is granted is reused in the call.
-  [local.audio, local.video] = await Promise.all([
-    acquire("audio"),
-    prefs.camOn ? acquire("video") : Promise.resolve(null),
-  ]);
+  // Ask for both devices up front; whatever is granted is reused in the call. One after the other:
+  // the Android app loses the first question when it gets two at once.
+  local.audio = await acquire("audio");
+  local.video = prefs.camOn ? await acquire("video") : null;
   if (!local.audio) prefs.micOn = false;
   if (!local.video) prefs.camOn = false;
   if (local.audio) local.audio.enabled = prefs.micOn;

@@ -24,3 +24,9 @@ rustc-ice-*.txt
 #.idea/
 
 .env
+
+# Desktop and Android apps
+desktop/gen/
+mobile/node_modules/
+mobile/android/
+*.jks
