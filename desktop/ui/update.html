@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>BVC</title>
+  <style>
+    body {
+      display: grid; place-content: center; gap: 14px; min-height: 100vh; margin: 0; text-align: center;
+      font-family: system-ui, sans-serif; background: #0b0d12; color: #eef0f6; color-scheme: dark;
+    }
+    h1, p { margin: 0; }
+    p { font-size: 14px; color: #98a0b4; }
+  </style>
+</head>
+<body>
+  <h1>BVC</h1>
+  <p id="status" role="status">Checking for updates…</p>
+  <script>
+    // Called by the app in src/main.rs.
+    function show(text) {
+      document.getElementById("status").textContent = text;
+    }
+  </script>
+</body>
+</html>

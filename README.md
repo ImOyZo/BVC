@@ -40,7 +40,7 @@ Rust server only holds the secret SFU tokens and tells everyone in a room who is
     Sent as H.264 so the graphics card can encode it. The SFU sends that bitrate to **each** viewer.
 - Speaking indicator, text chat with unread badge, join/leave notices
 - Light and dark theme, and a layout for phones, tablets and desktops
-- Windows and Android apps
+- Windows and Android apps that update themselves
 
 ## Setup
 
@@ -115,7 +115,8 @@ mobile/               Android app (Capacitor 6)
 ## Desktop and Android apps
 
 Both apps open your BVC server in their own window, so they need a server on `https://`. The web client
-isn't inside them: after you update the server, the apps show the new version too.
+isn't inside them: after you update the server, the apps show the new version too. The apps themselves
+update from your GitHub releases.
 
 ### Release on GitHub
 
@@ -130,8 +131,23 @@ Set up once, in the repository's **Settings → Secrets and variables → Action
 
    Keep `bvc.jks` and its password safe and out of git. Android only installs an update that is signed
    with the same key.
-2. **Variables:** `BVC_SERVER_URL`, the address people open BVC at (`https://call.example.com`).
-3. **Secrets:** `ANDROID_KEYSTORE`, the output of the `base64` command, and `ANDROID_KEYSTORE_PASSWORD`.
+2. Create the key that signs updates of the Windows app, and choose a password for it:
+
+   ```shell
+   npx @tauri-apps/cli@2 signer generate -w bvc-update.key
+   ```
+
+   Keep `bvc-update.key` and its password safe too. Without them, installed Windows apps can't update.
+3. Add these as repository variables and secrets:
+
+   | | Name | Value |
+   |---|---|---|
+   | Variable | `BVC_SERVER_URL` | The address people open BVC at, like `https://call.example.com` |
+   | Variable | `UPDATE_PUBLIC_KEY` | The text in `bvc-update.key.pub` |
+   | Secret | `UPDATE_PRIVATE_KEY` | The text in `bvc-update.key` |
+   | Secret | `UPDATE_PRIVATE_KEY_PASSWORD` | Its password |
+   | Secret | `ANDROID_KEYSTORE` | The output of the `base64` command |
+   | Secret | `ANDROID_KEYSTORE_PASSWORD` | The password of `bvc.jks` |
 
 Then push a tag for each release. The version comes from the tag:
 
@@ -142,6 +158,18 @@ git push origin v0.2.0
 
 The workflow builds `BVC_0.2.0_x64-setup.exe` and `BVC_0.2.0.apk` and puts them on the **Releases** page.
 To only try the build, use **Actions → Release → Run workflow** and download the files from the run.
+
+### Updates
+
+Installed apps update to the release that GitHub marks as **Latest**. The repository has to be public,
+because the apps download from it without a login.
+
+- **Windows:** looks for an update each time it starts, installs it and opens again. This takes a few
+  seconds.
+- **Android:** looks when you open the app, at most once an hour and never during a call, and asks before
+  it updates. The first time, Android wants you to allow BVC to install apps.
+
+Trial builds and apps you build yourself don't update.
 
 ### Build on your computer
 
@@ -162,8 +190,10 @@ cd android && ./gradlew installDebug
 - Windows app built without `BVC_SERVER_URL`: it asks for the address once. To change it, restart the
   app and click the address while it says "Connecting…".
 - The installer isn't code-signed, so Windows SmartScreen warns the first time.
-- The Android app can watch a shared screen but not share its own. Android also cuts the microphone while
-  the app is in the background.
+- The Android app can watch a shared screen but not share its own.
+- A call in the Android app goes on while the phone is locked or another app is open, but the camera
+  pauses. If the phone still ends calls, set BVC's battery use to **Unrestricted** in Android's settings.
+- In a phone's browser, locking the screen can still end the call. Use the app there.
 
 ## Accounts
 
@@ -234,5 +264,5 @@ after a server restart everyone rejoins by themselves.
 - Making admin user can access admin panel without disconnecting/opening new tab
 - Test higher bit-rate limit
 - Desktop app for macOS and Linux
-- Android: screen sharing, microphone in the background, own app icon
+- Android: screen sharing, own app icon
 - Store message and allow user to send message without joining the voice room

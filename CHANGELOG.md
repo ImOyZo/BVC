@@ -11,8 +11,11 @@ New design, Windows and Android apps
 
 - Windows app (`desktop/`) and Android app (`mobile/`). Both open your BVC server in their own window.
 - GitHub workflow that builds both apps and publishes them when you push a version tag.
+- Both apps update themselves from the GitHub releases: Windows when it starts, Android after asking.
+- Only one window of the Windows app. Starting it again brings the open one to the front.
 - Light and dark theme. It follows the system until you pick one in the lobby or admin panel.
 - Time in the call, shown at the top of the call.
+- The Android app shows a notification during a call. Tap it to go back to the call.
 - Button to show the password while typing it.
 
 ### Changed
@@ -23,6 +26,12 @@ New design, Windows and Android apps
 - The browser asks for the microphone and camera one after the other instead of both at once. The
   Android app needs this.
 - Animations are off for people who turned them off in their system.
+- Locking a phone shows your camera as off to the others, because phones stop the camera then.
+
+### Fixed
+
+- Locking the phone or opening another app no longer ends a call in the Android app.
+- After you unlock a phone, a lost connection is noticed within 4 seconds.
 
 ## 2026-12-16
 

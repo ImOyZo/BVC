@@ -1,5 +1,6 @@
 # Builds the Windows installer and the Android APK.
-# Pushing a tag like v0.2.0 also publishes both as a GitHub release. The README has the setup.
+# Pushing a tag like v0.2.0 also publishes both as a GitHub release, and installed apps update to it.
+# The README has the setup.
 name: Release
 
 on:
@@ -13,6 +14,8 @@ permissions:
 env:
   BVC_SERVER_URL: ${{ vars.BVC_SERVER_URL }}
   TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.1' }}
+  # Where released apps look for updates. Empty in a trial build, which doesn't update.
+  BVC_UPDATE_URL: ${{ github.ref_type == 'tag' && format('https://github.com/{0}/releases/latest/download/latest.json', github.repository) || '' }}
 
 defaults:
   run:
@@ -21,19 +24,37 @@ defaults:
 jobs:
   windows:
     runs-on: windows-latest
+    env:
+      UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATE_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATE_PRIVATE_KEY_PASSWORD }}
     steps:
+      - name: Check the settings
+        if: github.ref_type == 'tag'
+        run: |
+          for name in UPDATE_PUBLIC_KEY TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::${name/TAURI_SIGNING/UPDATE} is not set. See 'Desktop and Android apps' in the README."
+              exit 1
+            fi
+          done
+
       - uses: actions/checkout@v7
 
       - name: Build the installer
         working-directory: desktop
         run: |
-          echo "{\"version\":\"${TAG#v}\"}" > version.json
+          jq -n --arg version "${TAG#v}" --arg key "$UPDATE_PUBLIC_KEY" --arg url "$BVC_UPDATE_URL" '
+            {version: $version} + if $url == "" then {} else {
+              bundle: {createUpdaterArtifacts: true},
+              plugins: {updater: {endpoints: [$url], pubkey: $key, requireSignedVersion: true}}
+            } end' > version.json
           npx --yes @tauri-apps/cli@2 build --config version.json -- --locked
 
       - uses: actions/upload-artifact@v7
         with:
           name: windows
-          path: desktop/target/release/bundle/nsis/*.exe
+          path: desktop/target/release/bundle/nsis/*.exe*
           if-no-files-found: error
 
   android:
@@ -101,4 +122,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$TAG" *.exe *.apk --verify-tag --title "BVC $TAG" --generate-notes
+        run: |
+          files="https://github.com/$GH_REPO/releases/download/$TAG"
+          jq -n --arg version "${TAG#v}" --arg exe "$files/$(ls *.exe)" --arg apk "$files/$(ls *.apk)" \
+            --rawfile signature *.exe.sig '{
+              version: $version,
+              platforms: {"windows-x86_64": {url: $exe, signature: $signature}},
+              android: $apk
+            }' > latest.json
+          gh release create "$TAG" *.exe *.apk latest.json --verify-tag --title "BVC $TAG" --generate-notes

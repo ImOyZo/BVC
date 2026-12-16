@@ -112,6 +112,7 @@ async function toggleMic() {
       await audioTx.sender.replaceTrack(local.audio);
       if (selfTile) speaking.watch("self", local.audio, selfTile.el);
     }
+    if (local.audio && selfTile) keepAlive(); // again, now that the microphone is allowed
   }
   if (local.audio) local.audio.enabled = prefs.micOn;
   renderMediaButtons();
@@ -336,7 +337,14 @@ function send(msg) {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 function sendState() {
-  send({ type: "state", micOn: prefs.micOn && !!local.audio, camOn: prefs.camOn && !!local.video });
+  // Phones stop the camera while the screen is locked or another app is open.
+  const camPaused = document.hidden && matchMedia("(pointer: coarse)").matches;
+  send({ type: "state", micOn: prefs.micOn && !!local.audio, camOn: prefs.camOn && !!local.video && !camPaused });
+}
+
+/** Android app only: keep the call going while the phone is locked. Does nothing in a browser. */
+function keepAlive() {
+  window.Capacitor?.Plugins?.Call?.start().catch((e) => console.warn("keep alive", e));
 }
 
 async function joinCall(room) {
@@ -346,7 +354,11 @@ async function joinCall(room) {
   history.replaceState(null, "", `/room/${roomId}`);
   lastCheck = Date.now();
   setInterval(checkConnection, 5000);
-  window.addEventListener("online", onOnline);
+  window.addEventListener("online", checkSoon);
+  document.addEventListener("visibilitychange", () => {
+    sendState();
+    if (!document.hidden) checkSoon(); // a phone may have been asleep
+  });
 }
 
 /** Open the room's socket and enter once the server welcomes us. Also used to get back in. */
@@ -427,8 +439,8 @@ function checkConnection() {
   else send({ type: "ping" });
 }
 
-/** The network changed, e.g. another Wi-Fi. Check soon whether the connection survived. */
-function onOnline() {
+/** After the network changed or a phone was unlocked: check soon whether the connection survived. */
+function checkSoon() {
   if (reconnecting) return;
   const asked = Date.now();
   send({ type: "ping" });
@@ -452,6 +464,7 @@ function showCall(name) {
   $("call").classList.remove("hidden");
   $("room-name").textContent = name;
   startTimer();
+  keepAlive();
   speaking.start();
   sounds.join();
   selfTile = createTile(myName, { self: true });

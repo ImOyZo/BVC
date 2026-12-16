@@ -30,3 +30,6 @@ desktop/gen/
 mobile/node_modules/
 mobile/android/
 *.jks
+*.key
+*.key.pub
+desktop/version.json
