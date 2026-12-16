@@ -177,3 +177,4 @@ after a server restart everyone rejoins by themselves.
 - Test higher bit-rate limit
 - Desktop (Windows, Mac, Linux) and Mobile client
 - Better UI
+- Store message and allow user to send message without joining the voice room
