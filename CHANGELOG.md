@@ -1,11 +1,22 @@
 # Changelog
 
-Changes to BVC, newest first. There are no release tags yet (the version is still 0.1.0), so
-entries are grouped by date, with the commit each change came in.
+Changes to BVC, newest first. Entries are grouped by date, with the commit each change came in and
+the release tag if there is one.
 
 ## Unreleased
 
-New design, Windows and Android apps
+Speaker choice, screen volume, admin panel during a call
+
+### Added
+
+- Choose the speaker for the call, in the menu beside the microphone button. The choice is remembered,
+  and the default speaker takes over while yours is unplugged. Phones choose the speaker themselves.
+- Volume slider and mute button on a shared screen that has sound. Remembered for each person.
+- Admins can open the admin panel during a call. It takes the place of the videos, and the call goes on.
+
+## 2026-12-17, v0.1.0
+
+New design, Windows and Android apps (`16784cf`, `88d944a`)
 
 ### Added
 

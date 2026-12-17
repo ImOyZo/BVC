@@ -15,6 +15,9 @@ const ICON = {
   camOff: svg(CAM + SLASH),
   screen: svg('<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>'),
   arrow: svg('<path d="M6 15l6-6 6 6"/>'),
+  volume: svg('<path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/>'),
+  volumeOff: svg('<path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M22 9l-6 6M16 9l6 6"/>'),
+  admin: svg('<path d="M12 2l8 3v6c0 5-3.4 9.3-8 11-4.6-1.7-8-6-8-11V5z"/><path d="M9 12l2 2 4-4"/>'),
   chat: svg('<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'),
   link: svg('<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>'),
   close: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
@@ -142,27 +145,25 @@ async function toggleCam() {
 // ---------------------------------------------------------------- device menus
 let switching = false;
 
-async function renderDevices(kind) {
-  const { saved, list, menu, name } = DEVICES[kind];
+async function listDevices(list) {
   const all = await navigator.mediaDevices.enumerateDevices().catch(() => []);
   // Ids are blank until the browser has permission. "communications" is a Windows duplicate.
-  const devices = all.filter((d) => d.kind === list && d.deviceId && d.deviceId !== "communications");
+  return all.filter((d) => d.kind === list && d.deviceId && d.deviceId !== "communications");
+}
+
+const deviceItem = (text, checked, onclick) =>
+  h("button", { type: "button", className: "device", role: "menuitemradio", ariaChecked: checked, disabled: switching, onclick }, text);
+
+async function renderDevices(kind) {
+  const { saved, list, menu, name } = DEVICES[kind];
+  const devices = await listDevices(list);
   const current = local[kind]?.getSettings().deviceId ?? localStorage[saved];
-  const items = devices.map((d, i) => {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "device";
-    b.setAttribute("role", "menuitemradio");
-    b.setAttribute("aria-checked", d.deviceId === current);
-    b.textContent = d.label || `${name} ${i + 1}`;
-    b.disabled = switching;
-    b.onclick = () => chooseDevice(kind, d.deviceId);
-    return b;
-  });
-  if (!items.length) {
-    const p = document.createElement("p");
-    p.textContent = `No ${name.toLowerCase()} found, or permission was denied`;
-    items.push(p);
+  const items = devices.map((d, i) =>
+    deviceItem(d.label || `${name} ${i + 1}`, d.deviceId === current, () => chooseDevice(kind, d.deviceId)));
+  if (!items.length) items.push(h("p", {}, `No ${name.toLowerCase()} found, or permission was denied`));
+  if (kind === "audio" && canChooseSpeaker) {
+    items.unshift(h("h3", {}, name));
+    items.push(h("h3", {}, "Speaker"), ...await speakerItems());
   }
   $(menu).replaceChildren(...items);
 }
@@ -206,6 +207,88 @@ async function chooseDevice(kind, id) {
     renderMediaButtons();
     sendState();
   }
+}
+
+// ---------------------------------------------------------------- speaker
+// The chosen speaker is remembered in localStorage (speakerId). Phones choose it themselves.
+const canChooseSpeaker = "setSinkId" in HTMLMediaElement.prototype;
+let speakerId = ""; // in use now; "" is the system's default
+
+const useSpeaker = (output) => (output.sinkId === speakerId ? null : output.setSinkId?.(speakerId));
+
+/** An audio element for someone's sound. */
+function createAudio() {
+  const el = Object.assign(new Audio(), { autoplay: true });
+  useSpeaker(el)?.catch((e) => console.warn("speaker", e));
+  return el;
+}
+
+/** Play everything on the saved speaker, or on the default one while that is unplugged. */
+async function updateSpeaker() {
+  if (!canChooseSpeaker) return;
+  const saved = localStorage.speakerId;
+  speakerId = (await listDevices("audiooutput")).some((d) => d.deviceId === saved) ? saved : "";
+  const outputs = [...peers.values()].flatMap((p) => [p.audioEl, p.screenAudioEl]);
+  await Promise.all([...outputs, sounds.ctx].filter(Boolean).map(useSpeaker));
+}
+
+async function chooseSpeaker(id) {
+  toggleMenu("mic-menu", false);
+  localStorage.speakerId = id;
+  try {
+    await updateSpeaker();
+  } catch (e) {
+    console.warn("speaker", e);
+    toast("Could not use that speaker", true);
+    delete localStorage.speakerId;
+    updateSpeaker().catch(() => {});
+  }
+}
+
+async function speakerItems() {
+  const devices = await listDevices("audiooutput");
+  const byDefault = devices.find((d) => d.deviceId === "default");
+  const items = [
+    deviceItem(byDefault?.label || "System default", !speakerId, () => chooseSpeaker("")),
+    ...devices.filter((d) => d !== byDefault).map((d, i) =>
+      deviceItem(d.label || `Speaker ${i + 1}`, d.deviceId === speakerId, () => chooseSpeaker(d.deviceId))),
+  ];
+  // Firefox may leave some out of the list. Its own dialog has them all.
+  if (navigator.mediaDevices.selectAudioOutput) {
+    items.push(deviceItem("Other speaker…", false, async () => {
+      const picked = await navigator.mediaDevices.selectAudioOutput().catch(() => null); // null: cancelled
+      if (picked) chooseSpeaker(picked.deviceId);
+    }));
+  }
+  return items;
+}
+
+// ---------------------------------------------------------------- volume of shared screens
+// Remembered per person in localStorage (screenVolumes), from 0 to 1.
+const screenVolumes = JSON.parse(localStorage.screenVolumes ?? "{}");
+// iPhones leave the volume to their buttons, so there we only offer mute.
+const canSetVolume = Object.assign(new Audio(), { volume: 0.5 }).volume === 0.5;
+
+/** Mute button and slider for the sound of someone's shared screen. */
+function createVolume(name, audioEl) {
+  let before = 1; // what unmuting goes back to
+  const button = h("button", { type: "button" });
+  const slider = h("input", { type: "range", min: 0, max: 100, ariaLabel: `Volume of ${name}'s screen` });
+  const set = (volume) => {
+    if (volume) before = volume;
+    audioEl.volume = volume;
+    audioEl.muted = !volume;
+    slider.value = volume * 100;
+    slider.style.setProperty("--value", `${volume * 100}%`);
+    button.innerHTML = volume ? ICON.volume : ICON.volumeOff;
+    button.title = button.ariaLabel = volume ? "Mute this screen" : "Unmute this screen";
+    screenVolumes[name] = volume;
+    localStorage.screenVolumes = JSON.stringify(screenVolumes);
+  };
+  button.onclick = () => set(audioEl.muted ? before : 0);
+  slider.oninput = () => set(slider.value / 100);
+  set(screenVolumes[name] ?? 1);
+  return h("div", { className: "volume" }, button, canSetVolume && slider);
 }
 
 // ---------------------------------------------------------------- speaking indicator
@@ -328,7 +411,7 @@ let lastCheck = 0;
 const clientId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** peerId -> { info, tile, audioEl, screenTile, screenAudioEl, pulled: Map<trackName,{mid,kind}>, chain, retries } */
+/** peerId -> { info, tile, audioEl, screenTile, screenAudioEl, screenVolume, pulled: Map<trackName,{mid,kind}>, chain, retries } */
 const peers = new Map();
 /** mid -> { peerId, kind } for tracks we receive */
 const midMap = new Map();
@@ -463,9 +546,14 @@ function showCall(name) {
   $("lobby").classList.add("hidden");
   $("call").classList.remove("hidden");
   $("room-name").textContent = name;
+  // The admin panel takes the place of the people, so the call controls stay within reach.
+  $("stage").before($("admin"));
+  $("close-admin").textContent = "Back to call";
+  $("call-admin").classList.toggle("hidden", !me.isAdmin);
   startTimer();
   keepAlive();
   speaking.start();
+  updateSpeaker().catch((e) => console.warn("speaker", e));
   sounds.join();
   selfTile = createTile(myName, { self: true });
   renderMediaButtons();
@@ -602,11 +690,9 @@ function handleServerMsg(msg) {
 
 function addPeer(info) {
   const tile = createTile(info.username);
-  const audioEl = new Audio();
-  audioEl.autoplay = true;
   const peer = {
-    info, tile, audioEl,
-    screenTile: null, screenAudioEl: null,
+    info, tile, audioEl: createAudio(),
+    screenTile: null, screenAudioEl: null, screenVolume: null,
     pulled: new Map(), chain: Promise.resolve(), retries: 0,
   };
   peers.set(info.id, peer);
@@ -720,11 +806,16 @@ function onTrack(track, mid) {
       peer.screenTile.video.srcObject = new MediaStream([track]);
       break;
     case "screen-audio":
-      peer.screenAudioEl ??= Object.assign(new Audio(), { autoplay: true });
+      if (!peer.screenAudioEl) {
+        peer.screenAudioEl = createAudio();
+        peer.screenVolume = createVolume(peer.info.username, peer.screenAudioEl);
+      }
       peer.screenAudioEl.srcObject = new MediaStream([track]);
       peer.screenAudioEl.play().catch(() => {});
       break;
   }
+  // The picture and its sound arrive in any order.
+  if (peer.screenTile && peer.screenVolume) peer.screenTile.el.append(peer.screenVolume);
 }
 
 function detach(peer, kind) {
@@ -733,7 +824,8 @@ function detach(peer, kind) {
     peer.screenTile = null;
   } else if (kind === "screen-audio" && peer.screenAudioEl) {
     peer.screenAudioEl.srcObject = null;
-    peer.screenAudioEl = null;
+    peer.screenVolume.remove();
+    peer.screenAudioEl = peer.screenVolume = null;
   } else if (kind === "audio") {
     speaking.unwatch(peer.info.id);
     peer.audioEl.srcObject = null;
@@ -1123,6 +1215,24 @@ async function enterFromLobby(room) {
   }
 }
 
+/** Open or close the admin panel, from the rooms or during a call. */
+async function showAdmin(show) {
+  const inCall = !!selfTile;
+  if (show) {
+    try {
+      await openAdmin(me);
+    } catch (err) {
+      if (inCall) toast(err.message, true);
+      else $("lobby-error").textContent = err.message;
+      return;
+    }
+  }
+  $("admin").classList.toggle("hidden", !show);
+  $(inCall ? "stage" : "lobby").classList.toggle("hidden", show);
+  $("call-admin").classList.toggle("active", show);
+  if (!show && !inCall) loadRooms();
+}
+
 async function start() {
   initLobby();
   initAuth();
@@ -1149,25 +1259,15 @@ function initLobby() {
   $("btn-chat").insertAdjacentHTML("afterbegin", ICON.chat);
   $("btn-leave").innerHTML = ICON.leave;
   $("copy-link").insertAdjacentHTML("afterbegin", ICON.link);
+  $("call-admin").insertAdjacentHTML("afterbegin", ICON.admin);
   $("chat-close").innerHTML = ICON.close;
 
   setInterval(() => {
     if (!document.hidden && !$("lobby").classList.contains("hidden")) loadRooms();
   }, 5000);
-  $("open-admin").onclick = async () => {
-    try {
-      await openAdmin(me);
-      $("lobby").classList.add("hidden");
-      $("admin").classList.remove("hidden");
-    } catch (err) {
-      $("lobby-error").textContent = err.message;
-    }
-  };
-  $("close-admin").onclick = () => {
-    $("admin").classList.add("hidden");
-    $("lobby").classList.remove("hidden");
-    loadRooms();
-  };
+  $("open-admin").onclick = () => showAdmin(true);
+  $("close-admin").onclick = () => showAdmin(false);
+  $("call-admin").onclick = () => showAdmin($("admin").classList.contains("hidden"));
 
   $("preview-mic").onclick = $("btn-mic").onclick = toggleMic;
   $("preview-cam").onclick = $("btn-cam").onclick = toggleCam;
@@ -1193,6 +1293,9 @@ function initLobby() {
       if (!$(menu).classList.contains("hidden")) renderDevices(kind);
     });
   }
+  navigator.mediaDevices?.addEventListener("devicechange", () => {
+    if (selfTile) updateSpeaker().catch((e) => console.warn("speaker", e));
+  });
   $("btn-chat").onclick = () => toggleChat();
   $("chat-close").onclick = () => toggleChat(false);
   $("btn-leave").onclick = () => {
@@ -1215,7 +1318,7 @@ function initLobby() {
   document.addEventListener("keydown", (e) => {
     if ($("call").classList.contains("hidden")) return;
     if (e.key === "Escape") closeMenus();
-    if (e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.target.matches("input:not([type=range]), select") || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "m" || e.key === "M") toggleMic();
     if (e.key === "v" || e.key === "V") toggleCam();
   });

@@ -98,7 +98,7 @@ input, select { font: inherit; }
 .error:empty, .notice:empty { display: none; }
 
 /* main only: a screen share tile is also called .screen */
-main.screen { height: 100%; height: 100dvh; }
+main.screen, #admin { height: 100%; height: 100dvh; }
 
 .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: -.01em; }
 .logo { flex: none; width: 30px; height: 30px; color: var(--accent-strong); }
@@ -125,6 +125,7 @@ button.ghost {
 }
 button.ghost svg { flex: none; width: 18px; height: 18px; }
 button.ghost.small { min-height: 32px; padding: 0 10px; border: 0; }
+button.ghost.active { color: #fff; background: var(--accent-strong); border-color: transparent; }
 button.ghost.theme-toggle { width: 40px; padding: 0; }
 button.link {
   min-height: 32px; padding: 4px 0; background: none; border: 0; color: var(--link);
@@ -341,6 +342,9 @@ dialog::backdrop { background: rgba(0,0,0,.65); backdrop-filter: blur(2px); }
 #reconnecting { padding: 8px 18px; text-align: center; font-weight: 600; color: #1b1200; background: var(--warn); }
 
 .call-body { flex: 1; display: flex; min-height: 0; }
+/* Opened during a call, the admin panel takes the place of the stage. The call is always dark. */
+#call #admin { flex: 1; min-width: 0; height: auto; }
+#call #admin .theme-toggle { display: none; }
 .stage { flex: 1; display: flex; flex-direction: column; gap: 10px; padding: 12px 12px 12px calc(12px + var(--safe-l)); min-width: 0; }
 /* A grid, not a flex row: its row is only as high as the space left, so a tall video can't
    push its tile over the people below. */
@@ -397,6 +401,28 @@ dialog::backdrop { background: rgba(0,0,0,.65); backdrop-filter: blur(2px); }
 .tile .name .label { overflow: hidden; text-overflow: ellipsis; }
 .tile .name .mic:empty { display: none; }
 .tile .name svg { display: block; width: 14px; height: 14px; color: var(--danger-text); }
+/* Volume of a shared screen. The slider opens when you point at it, to keep the picture free. */
+.volume {
+  position: absolute; z-index: 3; right: 10px; bottom: 10px; display: flex; align-items: center; height: 36px;
+  border-radius: 18px; background: rgba(0,0,0,.6);
+}
+.volume button { display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 0; background: none; }
+.volume svg { width: 18px; height: 18px; }
+.volume input {
+  width: 0; height: 36px; margin: 0; opacity: 0; appearance: none; background: none; cursor: pointer;
+  transition: width .15s, opacity .15s, margin .15s;
+}
+.volume:hover input, .volume:focus-within input { width: 110px; margin-right: 14px; opacity: 1; }
+.volume input::-webkit-slider-runnable-track {
+  height: 4px; border-radius: 2px;
+  background: linear-gradient(90deg, #fff var(--value), rgba(255,255,255,.3) var(--value));
+}
+.volume input::-webkit-slider-thumb {
+  width: 14px; height: 14px; margin-top: -5px; appearance: none; border-radius: 50%; background: #fff;
+}
+.volume input::-moz-range-track { height: 4px; border-radius: 2px; background: rgba(255,255,255,.3); }
+.volume input::-moz-range-progress { height: 4px; border-radius: 2px; background: #fff; }
+.volume input::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radius: 50%; background: #fff; }
 
 .controls {
   align-self: center; display: flex; justify-content: center; align-items: center; gap: 12px;
@@ -414,6 +440,7 @@ dialog::backdrop { background: rgba(0,0,0,.65); backdrop-filter: blur(2px); }
   background: none; border: 0; border-radius: 8px;
 }
 .ctl-menu span { font-size: 13px; color: var(--muted); }
+.ctl-menu h3 { margin: 0; padding: 8px 12px 2px; font-size: 12px; font-weight: 650; color: var(--muted); }
 .ctl-menu p { padding: 9px 12px; font-size: 13px; color: var(--muted); }
 .ctl-menu .device { display: block; position: relative; padding-left: 34px; overflow-wrap: anywhere; }
 .ctl-menu .device[aria-checked="true"]::before { content: "✓"; position: absolute; left: 12px; color: var(--ok); }
@@ -463,7 +490,7 @@ dialog::backdrop { background: rgba(0,0,0,.65); backdrop-filter: blur(2px); }
 @media (hover: hover) {
   button.primary:hover { background: var(--accent); }
   button.primary.danger:hover { background: var(--danger); }
-  button.ghost:hover, .ctl-menu button:hover, .password button:hover { background: var(--surface-3); }
+  button.ghost:not(.active):hover, .ctl-menu button:hover, .password button:hover { background: var(--surface-3); }
   button.link:hover { color: var(--text); }
   .chip button:hover { background: var(--danger-strong); color: #fff; }
   .room-box:hover { border-color: var(--accent); box-shadow: var(--shadow); }
@@ -474,6 +501,7 @@ dialog::backdrop { background: rgba(0,0,0,.65); backdrop-filter: blur(2px); }
 @media (pointer: coarse) {
   .chip button { min-width: 36px; min-height: 36px; }
   button.ghost.small { min-width: 40px; min-height: 40px; }
+  .volume input { width: 100px; margin-right: 14px; opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
@@ -503,7 +531,8 @@ dialog::backdrop { background: rgba(0,0,0,.65); backdrop-filter: blur(2px); }
 }
 @media (max-width: 420px) {
   :root { --ctl: 46px; }
-  .controls { gap: 6px; }
+  .header-right, .controls { gap: 6px; }
+  .pill { padding: 4px 8px; }
   .split .ctl.arrow { width: 22px; }
 }
 /* Held sideways: save height. */

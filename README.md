@@ -31,11 +31,12 @@ Rust server only holds the secret SFU tokens and tells everyone in a room who is
 - Rooms: admins create them and add people. Everyone sees only the rooms they were added to, as
   boxes to click, with who is in the call right now
 - Admin panel: approve or reject accounts, make admins, disable or delete accounts, change emails,
-  create, rename and delete rooms, add and remove people
+  create, rename and delete rooms, add and remove people. Also opens during a call
 - Rejoins by itself after a network problem, without showing the person twice
 - Camera/mic preview before joining, mute (`M`) and camera (`V`) toggles
-- Switch microphone or camera during a call (arrow beside each button); the choice is remembered
-- Screen sharing (with tab/system audio where the browser allows it), shown in a spotlight area
+- Switch microphone, speaker or camera during a call (arrow beside each button); the choice is remembered
+- Screen sharing (with tab/system audio where the browser allows it), shown in a spotlight area, with
+  its own volume
   - Modes: game/video (1080p 60 fps, up to 8 Mbps), lighter (720p 60 fps, 4 Mbps), text (1440p 30 fps, 5 Mbps).
     Sent as H.264 so the graphics card can encode it. The SFU sends that bitrate to **each** viewer.
 - Speaking indicator, text chat with unread badge, join/leave notices
@@ -260,8 +261,8 @@ after a server restart everyone rejoins by themselves.
 
 - Changing a password while logged in
 - Automatically set first registered user as an admin
-- Speaker selection, simulcast
-- Making admin user can access admin panel without disconnecting/opening new tab
+- Simulcast
+- Volume for each person's voice
 - Test higher bit-rate limit
 - Desktop app for macOS and Linux
 - Android: screen sharing, own app icon
