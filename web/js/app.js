@@ -1,6 +1,6 @@
 import { openAdmin } from "./admin.js";
 import { $, API_BASE, api, avatar, colorFor, h, initial, toast } from "./api.js";
-import { SfuClient, setDegradation } from "./sfu.js";
+import { SfuClient } from "./sfu.js";
 
 // ---------------------------------------------------------------- icons
 const svg = (body) =>
@@ -836,40 +836,14 @@ function detach(peer, kind) {
 
 // ---------------------------------------------------------------- screen share
 // `hint` tells the encoder what it is looking at. `keep` is its degradationPreference for
-// slow connections: "balanced" stays near 60 fps by shrinking the picture (games), and
-// "maintain-resolution" gives up frame rate instead (text).
+// slow connections. Games keep both size and frame rate, and only get blurrier. Don't use
+// "balanced" for them: it starts every share at 10 fps and takes half a minute to recover.
+// "maintain-resolution" gives up frame rate to stay sharp (text).
 const SCREEN_MODES = {
-  game: { width: 1920, height: 1080, fps: 60, maxBitrate: 8_000_000, hint: "motion", keep: "balanced" },
-  light: { width: 1280, height: 720, fps: 60, maxBitrate: 4_000_000, hint: "motion", keep: "balanced" },
+  game: { width: 1920, height: 1080, fps: 60, maxBitrate: 8_000_000, hint: "motion", keep: "maintain-framerate-and-resolution" },
+  light: { width: 1280, height: 720, fps: 60, maxBitrate: 4_000_000, hint: "motion", keep: "maintain-framerate-and-resolution" },
   text: { width: 2560, height: 1440, fps: 30, maxBitrate: 5_000_000, hint: "detail", keep: "maintain-resolution" },
 };
-
-/**
- * Chrome shrinks a "balanced" picture in the first seconds, before it knows how fast the
- * connection is, and then often leaves it small. When there is bandwidth for the full
- * bitrate, switching the preference away and back makes it try full size again. Each try
- * waits twice as long as the last (up to a minute), so a picture that really doesn't fit won't keep jumping.
- */
-function keepFullSize({ mid, transceiver: { sender } }, track, mode) {
-  let wait = 8000;
-  let next = Date.now() + wait;
-  const client = sfu;
-  const timer = setInterval(async () => {
-    if (track.readyState === "ended" || client !== sfu) return clearInterval(timer);
-    if (Date.now() < next) return;
-    let out, pair;
-    for (const s of (await client.pc.getStats()).values()) {
-      if (s.type === "outbound-rtp" && s.mid === mid) out = s;
-      if (s.type === "candidate-pair" && s.nominated) pair = s;
-    }
-    const shrunk = out?.qualityLimitationReason === "bandwidth" && out.frameHeight < track.getSettings().height * 0.95;
-    if (!shrunk || !(pair?.availableOutgoingBitrate >= mode.maxBitrate) || track.readyState === "ended") return;
-    wait = Math.min(wait * 2, 60000);
-    next = Date.now() + wait;
-    await setDegradation(sender, "maintain-resolution");
-    await setDegradation(sender, mode.keep);
-  }, 2000);
-}
 
 const MENUS = { "mic-menu": "btn-mic-menu", "cam-menu": "btn-cam-menu", "screen-menu": "btn-screen" };
 
@@ -939,7 +913,6 @@ async function publishScreen(client) {
     const mids = pushed.map((p) => p.mid);
     if (screenShare !== share) return await client.closeTracks(mids); // stopped meanwhile
     share.mids = mids;
-    if (mode.keep === "balanced") keepFullSize(pushed[0], items[0].track, mode);
     send({
       type: "publish",
       sessionId: client.sessionId,

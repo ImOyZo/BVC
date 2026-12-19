@@ -5,7 +5,7 @@ the release tag if there is one.
 
 ## Unreleased
 
-Speaker choice, screen volume, admin panel during a call
+Speaker choice, screen volume, admin panel during a call, smoother game sharing
 
 ### Added
 
@@ -13,6 +13,15 @@ Speaker choice, screen volume, admin panel during a call
   and the default speaker takes over while yours is unplugged. Phones choose the speaker themselves.
 - Volume slider and mute button on a shared screen that has sound. Remembered for each person.
 - Admins can open the admin panel during a call. It takes the place of the videos, and the call goes on.
+
+### Changed
+
+- On a slow connection, a shared game gets blurrier instead of smaller or choppier.
+
+### Fixed
+
+- A shared game no longer looks like a slideshow. It ran at about 10 fps and in a small size for the
+  first half minute, also on a fast connection.
 
 ## 2026-12-17, v0.1.0
 

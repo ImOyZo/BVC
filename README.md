@@ -37,7 +37,8 @@ Rust server only holds the secret SFU tokens and tells everyone in a room who is
 - Switch microphone, speaker or camera during a call (arrow beside each button); the choice is remembered
 - Screen sharing (with tab/system audio where the browser allows it), shown in a spotlight area, with
   its own volume
-  - Modes: game/video (1080p 60 fps, up to 8 Mbps), lighter (720p 60 fps, 4 Mbps), text (1440p 30 fps, 5 Mbps).
+  - Modes: game/video (1080p, up to 60 fps and 8 Mbps), lighter (720p, up to 60 fps and 4 Mbps), text (1440p 30 fps, 5 Mbps).
+    The browser may capture fewer frames: about 35 fps for a 1080p game in Chrome and Edge on our test PC.
     Sent as H.264 so the graphics card can encode it. The SFU sends that bitrate to **each** viewer.
 - Speaking indicator, text chat with unread badge, join/leave notices
 - Light and dark theme, and a layout for phones, tablets and desktops

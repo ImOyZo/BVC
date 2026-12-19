@@ -18,10 +18,12 @@ function useCodec(transceiver, mimeType) {
 }
 
 /** What to give up first when the connection or the computer can't keep up. */
-export async function setDegradation(sender, degradationPreference) {
+async function setDegradation(sender, degradationPreference) {
   try {
     await sender.setParameters({ ...sender.getParameters(), degradationPreference });
   } catch (e) {
+    // Older browsers don't know this one and refuse it.
+    if (degradationPreference === "maintain-framerate-and-resolution") return setDegradation(sender, "maintain-framerate");
     console.warn("degradationPreference not applied", e);
   }
 }
